@@ -499,31 +499,35 @@ Directory creation details:
 	  ║  Agent Hub 是多机器协作面板，可以：                          ║
 	  ║  • 看实时任务进度（DAG）· 跨机器文件锁 · Worker 心跳监控     ║
 	  ║                                                              ║
-	  ║  🔗 安装教程：hub.stifer.xyz/setup?business={项目标识码}     ║
-	  ║     （打开链接，选操作系统，复制配置文件，3 分钟搞定）        ║
+		  ║  🔗 安装：git clone git@github.com:toustifer/agent-hub.git       ║
+		  ║     cd mcp-server && npm install && 配 .mcp.json（见下方）   ║
 	  ║                                                              ║
 	  ║  需要我帮你自动配置吗？                                      ║
-	  ║  [1] 是，帮我自动配置（需要 agent-hub 仓库在本地）           ║
+		  ║  [1] 是，帮我自动配置（自动 clone agent-hub 并设置）       ║
 	  ║  [2] 先跳过，我稍后自己配                                    ║
 	  ║  [3] Agent Hub 是什么？详细介绍一下                          ║
 	  ╚══════════════════════════════════════════════════════════════╝
 	  ```
-	  4. 用户选 [1]：自动写入以下配置到项目 `.mcp.json`（一行 URL，全平台通用，不需 clone agent-hub）：
-	  ```json
-	  {
-	    "mcpServers": {
-	      "hub": {
-	        "type": "http",
-	        "url": "https://hub.stifer.xyz/mcp?business=项目标识码"
-	      }
-	    }
-	  }
-	  ```
-	  然后告知 Dashboard 链接和 `/mcp` 验证命令
-	  5. 用户选 [2] 或 [3]：尊重选择，但记录本次跳过了 hub 配置
-	  6. **无论结果如何，Leader 后续在 pre-flight 检查中再次提醒**
-	- **`.mcp.json` 加入 `.gitignore`**：因为 `.mcp.json` 包含本机绝对路径（`D:/...` vs `/Users/...`），必须被 gitignore，每台机器自己生成。如果 `.gitignore` 中没有 `.mcp.json`，Leader 提示用户添加
-- Write handbook.json template to `.mycompany/templates/handbook.json`
+		  4. 用户选 [1]：自动 clone agent-hub 并写入以下配置到项目 `.mcp.json`：
+		  ```json
+		  {
+		    "mcpServers": {
+		      "hub": {
+		        "command": "node",
+		        "type": "stdio",
+		        "args": ["{agent-hub-path}/mcp-server/index.js"],
+		        "env": {
+		          "HUB_API_URL": "https://hub.stifer.xyz"
+		        }
+		      }
+		    }
+		  }
+		  ```
+		  其中 `{agent-hub-path}` 为 clone 到的本地路径（如 `~/agent-hub` 或 `D:/myprogram/agent-hub`）。Dashboard: hub.stifer.xyz/team/{项目标识码}
+		  5. 用户选 [2] 或 [3]：尊重选择，但记录本次跳过了 hub 配置
+		  6. **无论结果如何，Leader 后续在 pre-flight 检查中再次提醒**
+		- **`.mcp.json` 加入 `.gitignore`**：因为 `.mcp.json` 包含本机绝对路径（`D:/...` vs `/Users/...`），必须被 gitignore，每台机器自己生成。如果 `.gitignore` 中没有 `.mcp.json`，Leader 提示用户添加
+	- Write handbook.json template to `.mycompany/templates/handbook.json`
 - **If `identity.json` has no `userId`**: prompt user for name, write to `identity.json`
 - **If user invoked `/agent-company init`**: proceed to **Phase 0.5 — Init Analysis**
 - **If user provided a goal**: create `leader/leader.json` skeleton with `workers: []` and `dag: []`, then proceed to Phase 1
@@ -948,6 +952,30 @@ Leader 在 Phase 1 开始分派任务前，**必须先检查 hub 是否可达**�
 ```
 
 **关键原则**：无论 hub 是否可用，任务执行都不应被阻塞。但 Leader **必须**明确告知用户当前 hub 状态，不允许"不知道连没连，反正没报错"的灰色状态。
+
+### Hub 成员检查（MANDATORY — hub 连通后执行）
+
+Hub 连通检查通过后，Leader **必须**验证当前用户是否已是该 business 的成员：
+
+1. 调用 `mcp__hub__hub_list_my_businesses` 获取用户已加入的业务列表
+2. 从 `.mycompany/config.json` 读取 `business_code`
+3. 检查 `business_code` 是否在返回列表中：
+   - **在列表中** → ✅ 已是成员，正常进行
+   - **不在列表中** → 展示引导：
+   ```
+   ╔══════════════════════════════════════════════════════════════╗
+   ║  🔒 你尚未加入 "{business_code}" 项目                        ║
+   ║                                                              ║
+   ║  该项目已在 Agent Hub 注册。加入后可以同步任务、锁、         ║
+   ║  Worker 状态，与团队成员协作。                                ║
+   ║                                                              ║
+   ║  [1] 发送链接请求（管理员审批后即可加入）                    ║
+   ║  [2] 跳过，离线工作（不同步 hub）                            ║
+   ╚══════════════════════════════════════════════════════════════╝
+   ```
+4. 用户选 [1]：调用 `mcp__hub__hub_create_link_request({ business_code: "{bc}", device_info: "{\"host\":\"{hostname}\",\"worker_id\":\"leader\"}" })`，然后告知用户："链接请求已发送！管理员需要在 https://hub.stifer.xyz/team/{bc} 审批。审批通过后我会自动检测到。"
+5. 用户选 [2]：跳过所有 hub MCP 调用，不影响任务执行。提醒用户随时可以通过 `mcp__hub__hub_create_link_request` 重新请求。
+6. **后续每次 Phase 1 开始时，重新检查成员状态**——可能已被批准
 
 ### 跨机器路径适配
 
