@@ -20,9 +20,9 @@ Workers are **persistent business domain agents**, not ephemeral task executors.
 Each Worker:
 - Owns a business domain (orders, chat, match, payment, etc.)
 - Is **never deleted** — only merged or split
-- Accumulates a `history[]` of completed tasks
+- Accumulates a `history[]` of completed tasks (kept in `leader.json` cache for reporting / backward compatibility)
 - Is `idle` (available) or `busy` (executing a task)
-- The DAG (`dag[]`) only contains **pending** and **in_progress** tasks. Completed tasks are removed from DAG and appended to the Worker's `history[]`.
+- **Task lifecycle lives in agentflow** (created via MCP, tracked as `pending` / `in_progress` / `completed`). `leader.json` may keep a cached DAG snapshot for HTML/Dashboard rendering, but the source of truth is agentflow. Completed tasks are persisted in agentflow; their summary may be mirrored into the Worker's local `history[]` for reporting.
 
 ## Leader Responsibilities (MANDATORY)
 
@@ -30,7 +30,8 @@ Leader is the **conductor**, not a worker. Leader's job is plan, dispatch, revie
 
 ### Leader MUST do
 - Analyze goals, decompose into tasks, assign to Workers
-- Update `leader.json` (dag[] + workers[] + overlapAnalysis)
+- **Create / update tasks via `agentflow.task_create` / `agentflow.update_task`** (source of truth)
+- Update `leader.json` **cache** (workers[] + overlapAnalysis + optional dag[] snapshot for HTML/Dashboard) — NOT as primary task store
 - Dispatch Workers via Agent tool with proper prompts
 - Review Worker output against acceptance criteria
 - Present results to the user
@@ -141,24 +142,24 @@ One per major page. Thin wrappers that own page-level files.
 ## Options
 
 - `$ARGUMENTS` may contain:
-  - A task goal (e.g. `"add login module"`) — **appends to existing DAG** (default when leader.json exists)
-  - `init` — **first-time setup only** (`.mycompany/` must NOT exist). Analyzes codebase + docs, generates baseline leader.json with domain Workers. Refuses to run if `.mycompany/` already exists — use `reset` instead.
-  - `reset` — **re-analyze an existing project** from scratch. Backs up old `leader.json` → `leader.json.bak.{timestamp}`, then re-runs init analysis to generate fresh domain Workers. Requires user confirmation.
-  - `fresh` — **architecture review & continuous improvement**. Leader reviews recent Worker activity (git log, completed history), audits domain coverage (are there code modules without a domain Worker?), and proposes new domain Workers or boundary adjustments. Does NOT wipe anything. Requires user confirmation.
-  - `update` — **sync project with remote**. Runs `git pull` to get latest leader.json + code, then `git push` any local changes. Use before starting work to ensure you have the latest state.
-  - `review [taskId]` — **re-review a task or show review dashboard**. Without args: shows all pending tasks and worker statuses. With `T5`: re-checks acceptance criteria against actual code, updates report.
+  - A task goal (e.g. `"add login module"`) — **appends new tasks to the agentflow task queue** (default when `.mycompany/` exists). The `leader.json` `dag[]` cache snapshot is mirrored after creation.
+  - `init` — **first-time setup only** (`.mycompany/` must NOT exist). Analyzes codebase + docs, generates baseline `leader.json` cache with domain Workers AND initializes the agentflow namespace. Refuses to run if `.mycompany/` already exists — use `reset` instead.
+  - `reset` — **re-analyze an existing project** from scratch. Backs up old `leader.json` → `leader.json.bak.{timestamp}` AND archives the old agentflow namespace / task records, then re-runs init analysis to generate fresh domain Workers. Requires user confirmation.
+  - `fresh` — **architecture review & continuous improvement**. Leader reviews recent Worker activity (git log, completed history from agentflow), audits domain coverage (are there code modules without a domain Worker?), and proposes new domain Workers or boundary adjustments. Does NOT wipe anything. Requires user confirmation.
+  - `update` — **sync project with remote**. Runs `git pull` to get latest `leader.json` cache + code, syncs from agentflow, then `git push` any local changes. Use before starting work to ensure you have the latest state.
+  - `review [taskId]` — **re-review a task or show review dashboard**. Without args: queries agentflow for all pending tasks and worker statuses. With `T5`: re-checks acceptance criteria against actual code, updates report.
   - `reflect` — **pattern detection & playbook generation**. Leader scans recent Worker retrospectives and review records for repeated patterns (≥3 same issues). Generates playbook drafts for user approval. Also checks Worker experience.md files for gaps. Requires user confirmation for any playbook changes.
   - `upgrade` — **update the skill itself**. Runs `git pull` in `~/.claude/skills/agent-company/` to fetch the latest SKILL.md and agents. Use when the team releases new skill features.
-  - `new "task goal"` — starts a **fresh session**, replacing existing DAG
-  - `resume` — restores the last session and continues unfinished tasks
-  - `status` — shows current session progress without starting work
+  - `new "task goal"` — starts a **fresh session**, replacing existing agentflow tasks and resetting the `leader.json` cache snapshot
+  - `resume` — restores the last session and continues unfinished tasks (reads from agentflow, mirrors into `leader.json` cache)
+  - `status` — shows current session progress without starting work (queries agentflow live)
   - `lang zh` or `lang en` — switch display language (default: zh)
 
 ### Append vs New
 
 When a leader.json already exists and user provides a new goal:
-- **Default (append)**: Leader reads the current DAG + existing module docs → analyzes the NEW goal → appends new tasks to the DAG → preserves existing Worker definitions → increments task numbering from the last used ID.
-- **`new` flag**: Wipes leader.json and starts fresh.
+- **Default (append)**: Leader queries **agentflow** for the current task list (treated as source of truth) → reads cached module docs and Worker definitions from `leader.json` → analyzes the NEW goal → calls `agentflow.task_create` for each new subtask → preserves existing Worker definitions → increments task IDs from the last used ID.
+- **`new` flag**: Tears down the agentflow session (or archives its tasks) AND wipes `leader.json` cache, then starts fresh.
 
 ### Init Mode (first-time only)
 
@@ -173,18 +174,18 @@ This mode analyzes the entire existing codebase and generates a `leader.json` wh
 3. Read `README.md` — understand project overview and architecture
 4. Read key config files — `app.json`, `project.config.json`, etc.
 5. Dispatch a **Leader** agent with an init-specific prompt (see below)
-6. Leader produces `leader.json` where:
+6. Leader produces a `leader.json` **cache** (compatibility layer) where:
    - `workers[]` contains one entry per discovered business domain
    - Each Worker has `domain: true`, `files` listing its source files, and a `history[]` documenting existing code as completed work
-   - `dag[]` starts empty (existing code is recorded in Worker histories, not as tasks)
-   - `architectureLayers` groups Workers by layer
-   - `designDecisions` records key architectural patterns
-7. Proceed to **Phase 1.5** (DAG visualization) — user can see the full business landscape in browser (Workers section + empty task queue)
-8. **Skip Phase 2** — no Workers dispatched (all existing code is baseline)
+   - No `dag[]` tasks need to be created at init time (existing code is recorded in Worker histories, not as tasks). If a `dag[]` snapshot is present in cache, it starts empty.
+   - `architectureLayers` and `designDecisions` belong in **namespace metadata** via agentflow, with mirrors in `leader.json` for compat.
+7. **Initialize the agentflow namespace** if not already created in Phase 0; sync Worker roster metadata into the namespace. Existing code is captured as Worker baseline `history[]` — not as agentflow tasks.
+8. Proceed to **Phase 1.5** (DAG visualization) — user can see the full business landscape in browser (Workers section + empty task queue)
+9. **Skip Phase 2** — no Workers dispatched (all existing code is baseline)
 
 **Init Leader Prompt Requirements:**
 
-The Leader agent dispatched for `init` MUST produce a `leader.json` with:
+The Leader agent dispatched for `init` MUST produce a `leader.json` cache with:
 
 - `sessionId`: auto-generated
 - `goal`: extracted from project README or description
@@ -192,10 +193,12 @@ The Leader agent dispatched for `init` MUST produce a `leader.json` with:
 - `status`: `"baseline"` (snapshot of existing code)
 - `workers[]`: one per discovered business domain
   - Each worker: `id`, `title`, `scope`, `domain: true`, `files` (actual source files), `status: "idle"`, `currentTask: null`, `history[]` with one entry describing what exists
-- `dag[]`: empty array (no pending work)
-- `architectureLayers`: Workers grouped by layer (e.g., L0_Config, L1_Foundation, L2_Business)
-- `designDecisions`: key patterns found
+- `dag[]` (optional cache snapshot): empty array if present (no pending work; agentflow is empty too)
+- `architectureLayers`: Workers grouped by layer (mirror of namespace metadata)
+- `designDecisions`: key patterns found (mirror of namespace metadata)
 - Worker `history[]` entries have: `taskId`, `title`, `description`, `completedAt`, `outputFiles`
+
+Note: `leader.json` itself remains the local cache. The authoritative namespace metadata (architecture, designDecisions, overlapAnalysis, task records) is mirrored into agentflow via MCP during init.
 
 **Init Worker Schema:**
 ```json
@@ -268,7 +271,8 @@ Reset re-analyzes the codebase from scratch (same analysis as init), but first *
 1. **Collect Intelligence**:
    - Read all Worker reports: `.mycompany/workers/*/session.json`
    - Read recent git log: `git log --oneline -30`
-   - Read current `leader.json` (full workers + dag + designDecisions)
+   - Query **agentflow** for the recent task history (source of truth for completed tasks)
+   - Read current `leader.json` cache for `workers[]` + design decisions (architecture metadata also lives in namespace metadata)
    - Read module docs: `docs/modules/*.md`
    - Scan source tree for drift vs Worker `files` declarations
 2. **Dispatch Leader for Architecture Audit**:
@@ -297,8 +301,10 @@ Write updates to leader.json:
 - **Split Workers**: Original Worker keeps narrow scope, new Worker gets split-off domain
 - **NEVER delete or remove Workers** — set their status to "merged" if consolidated
 
-#### 2. Tasks (append to dag[])
-New tasks for implementation work. Task IDs prefixed by category:
+#### 2. Tasks (create via agentflow.task_create)
+New tasks for implementation work are created in agentflow (the source of truth) via MCP. Optionally mirror them into `leader.json` `dag[]` cache snapshot for HTML rendering.
+
+Task IDs prefixed by category:
 - **R** (Refactor): split large files, adjust boundaries
 - **D** (Docs): update stale module docs
 - **C** (Cleanup): remove dead code, retire old flags
@@ -307,8 +313,8 @@ New tasks for implementation work. Task IDs prefixed by category:
 
 Constraints:
 - Max 8 tasks. Be surgical.
-- Append to dag[], do NOT touch existing tasks.
-- Tasks tagged with `"tags": ["fresh"]`.
+- Create via `agentflow.task_create`; do NOT touch existing agentflow tasks (cached `dag[]` may be mirrored after the fact).
+- Tasks tagged with `"tags": ["fresh"]` in agentflow metadata.
 ```
 
 3. **Review Leader's Output**: Verify new tasks make sense, Boundary changes are correct.
@@ -372,7 +378,7 @@ Language is stored in `.mycompany/config.json`:
 
 ## Multi-User Collaboration (Git as Distributed Lock)
 
-When multiple people use `/agent-company` on the same project, they coordinate through the shared Git repository. **A successful `git push` is the lock.**
+When multiple people use `/agent-company` on the same project, they coordinate through the shared Git repository. **A successful `git push` is the lock** for the local cache (`leader.json`); however, **task availability and lifecycle itself live in agentflow**, so the canonical "is T5 still claimable?" answer always comes from a fresh agentflow query — not from a cached `status: "pending"` field.
 
 ### How It Works
 
@@ -380,11 +386,13 @@ When multiple people use `/agent-company` on the same project, they coordinate t
 User A                          Git Remote                    User B
   │                                │                            │
   │ git pull                       │                            │
-  │ T5 = pending                   │                            │
+  │ query agentflow ─────────────► │  T5 = pending              │
   │                                │              git pull ──── │
-  │                                │    T5 = pending            │
+  │                                │    query agentflow ► T5 ok │
   │                                │                            │
-  │ claim T5 in leader.json        │                            │
+  │ claim T5 in agentflow          │                            │
+  │ mirror claim intent into       │                            │
+  │   leader.json cache            │                            │
   │ git commit + push ──────────▶  │  ✅ accepted               │
   │                                │                            │
   │                                │              git pull ──── │
@@ -392,7 +400,8 @@ User A                          Git Remote                    User B
   │                                │  ← "已被领走"               │
   │                                │                            │
   │ ... work on T5 ...             │                            │
-  │ T5 → completed                 │                            │
+  │ mark completed in agentflow    │                            │
+  │ mirror to leader.json cache    │                            │
   │ git push ──────────────────▶   │  ✅                        │
   │                                │              git pull ──── │
   │                                │  T5 ✅, T10 unlocked       │
@@ -402,31 +411,34 @@ User A                          Git Remote                    User B
 
 Before dispatching ANY Worker, the Reviewer MUST:
 
-1. **`git pull`** — get latest leader.json
-2. **Find a ready task** (status=pending, no unexpired claim, deps satisfied)
-3. **Write claim**: set `claimedBy`, `claimedAt` (ISO timestamp) in leader.json
-4. **`git commit + git push`** — this is the lock acquisition
-5. **If push fails** (someone else pushed first) → `git pull` again → find another task → retry
-6. **If push succeeds** → lock acquired → set Worker `status: "busy"`, `currentTask: taskId` → dispatch Worker
+1. **`git pull`** — get latest `leader.json` cache
+2. **Query agentflow for ready tasks** — agentflow is the source of truth: a task is ready if its status is `pending`, dependencies are satisfied, and no other user has it `in_progress`. Do NOT rely on a cached `status` field in `leader.json`.
+3. **Write claim intent in cache** — if the task is mirrored into `leader.json`, set `claimedBy` and `claimedAt` (ISO timestamp). Read `identity.json` for your `userId`. The cached fields are presentational / compatibility only.
+4. **Transition source-of-truth state**: call `agentflow.update_task({ task_id, status: "in_progress" })` via MCP.
+5. **`git commit + git push`** — this is the lock acquisition for the cache update.
+6. **If push fails** (someone else pushed first) → `git pull` again → query agentflow again → find another ready task or retry if the agentflow state still allows it.
+7. **If push succeeds** → lock acquired → set Worker `status: "busy"`, `currentTask: taskId` in `leader.json` cache → dispatch Worker.
 
 ### Lock Expiry
 
-A claim older than **30 minutes** with status still `pending` is considered expired. Other users may overwrite it.
+A cached `claimedAt` older than **30 minutes** is **only a UI / collaboration hint**. Whether the task is still actually available must be re-verified through agentflow — a stale `claimedBy` in `leader.json` does NOT mean the task is locked if agentflow has already moved it to `in_progress` (by someone else) or `completed`.
 
-The `claimedAt` field allows the DAG HTML to show "claimed X min ago" and flag stale claims.
+The `claimedAt` field still lets the DAG HTML show "claimed X min ago" and flag stale cache entries, but the authoritative lock is agentflow's task state.
 
-### Task schema
+### Task schema (in agentflow)
+
+The authoritative task record lives in agentflow. `leader.json` may mirror the following fields for HTML rendering / backward compatibility, but MUST NOT be edited to change `taskId`, `assignedWorker`, `dependencies`, or `status`:
 
 ```json
 {
   "taskId": "T5",
   "claimedBy": "stifer",
   "claimedAt": "2026-05-22T15:30:00+08:00",
-  "assignedWorker": "worker-order",
-  "status": "pending",
-  ...
+  "assignedWorker": "worker-order"
 }
 ```
+
+A task's `status` (`pending` / `in_progress` / `completed`) exists **only** in agentflow and is set via MCP — never hand-edited in cache files.
 
 ### Per-user identity
 
@@ -448,10 +460,10 @@ If `identity.json` doesn't exist or `userId` is not set, prompt the user to set 
 
 ```
 .mycompany/
-  config.json              # { "language": "zh", "business_code": "项目唯一标识" }
+  config.json              # { "language": "zh", "business_code": "项目唯一标识", "agentflow_namespace_id": "..." }
   identity.json            # { "userId", "name" } — prompt user if empty
   leader/
-    leader.json            # empty skeleton: { goal, dag[], workers[], ... }
+    leader.json            # cache / compat layer: { goal, workers[], overlapAnalysis, designDecisions, dag? } — NOT the source of truth for task lifecycle
     playbook.md            # empty (Leader work standards — populated by reflect)
     diary/
   workers/                 # created on demand per Worker via initWorker()
@@ -526,11 +538,36 @@ Directory creation details:
 		  其中 `{agent-hub-path}` 为 clone 到的本地路径（如 `~/agent-hub` 或 `D:/myprogram/agent-hub`）。Dashboard: hub.stifer.xyz/team/{项目标识码}
 		  5. 用户选 [2] 或 [3]：尊重选择，但记录本次跳过了 hub 配置
 		  6. **无论结果如何，Leader 后续在 pre-flight 检查中再次提醒**
+		- **Agentflow MCP 接入（MANDATORY — 在 hub 配置后自动执行）**：
+			1. 检查项目 `.mcp.json` 的 `mcpServers` 中是否已存在 `agentflow` 条目
+			2. **如果已存在** → 跳过写入步骤，直接进入第 4 步验证连通性
+			3. **如果不存在** → 向 `mcpServers` 追加以下 stdio 配置：
+			```json
+			{
+			  "mcpServers": {
+			    "agentflow": {
+			      "command": "npx",
+			      "type": "stdio",
+			      "args": ["-y", "@anthropic-ai/agentflow", "mcp"]
+			    }
+			  }
+			}
+			```
+			4. 调用 `flow_ping` 验证 agentflow server 连通性。若失败则记录警告，**不阻塞后续流程**
+			5. 创建初始 namespace：通过 agentflow MCP 创建 namespace（如 `flow_create_namespace`），namespace 名称复用 `business_code`
+			6. 将返回的 `namespace_id` 写入 `.mycompany/config.json`，补充到已有配置中：
+			```json
+			{
+			  "language": "zh",
+			  "business_code": "{business_code}",
+			  "agentflow_namespace_id": "{namespace_id}"
+			}
+			```
 		- **`.mcp.json` 加入 `.gitignore`**：因为 `.mcp.json` 包含本机绝对路径（`D:/...` vs `/Users/...`），必须被 gitignore，每台机器自己生成。如果 `.gitignore` 中没有 `.mcp.json`，Leader 提示用户添加
 	- Write handbook.json template to `.mycompany/templates/handbook.json`
 - **If `identity.json` has no `userId`**: prompt user for name, write to `identity.json`
 - **If user invoked `/agent-company init`**: proceed to **Phase 0.5 — Init Analysis**
-- **If user provided a goal**: create `leader/leader.json` skeleton with `workers: []` and `dag: []`, then proceed to Phase 1
+- **If user provided a goal**: ensure the agentflow namespace exists (Phase 0 created one — verify `agentflow_namespace_id` is in `.mycompany/config.json`), then proceed to Phase 1 where tasks are created via `agentflow.task_create`. The `leader.json` skeleton is created with `workers: []` (and an empty optional `dag: []` cache) for HTML / Debug rendering only.
 - **If user invoked `/agent-company reset`**: refuse — use `init` instead
 
 2. If `.mycompany/` already exists:
@@ -573,10 +610,10 @@ Identify business domains from actual directory layout:
 Dispatch a **Leader** agent with this prompt:
 
 ```
-You are analyzing an EXISTING codebase to create a baseline domain map. This is NOT a work session — you are documenting what already exists as persistent Workers.
+You are analyzing an EXISTING codebase to create a baseline domain map. This is NOT a work session — you are documenting what already exists as persistent Workers. **agentflow is the source of truth for task lifecycle**; leader.json is a local cache / compatibility layer that mirrors the Worker roster.
 
 ## What to Do
-Read the project's documentation and source code to understand the current business domains. Then produce a leader.json where each domain is a persistent Worker with history.
+Read the project's documentation and source code to understand the current business domains. Then produce a leader.json cache where each domain is a persistent Worker with history, AND push the same Worker roster (and design metadata) into the agentflow namespace via MCP.
 
 ## Steps
 1. Read docs/FUNCTIONAL_SPEC.md (if exists) to understand the overall system
@@ -584,8 +621,9 @@ Read the project's documentation and source code to understand the current busin
 3. Read docs/modules/*.md — each doc describes one business module
 4. Scan source directories to verify file existence and understand structure
 5. Read README.md for project context
+6. Read .mycompany/config.json for `agentflow_namespace_id` (already created in Phase 0). If missing or no namespace exists yet, create one via agentflow MCP before writing.
 
-## Output: leader.json
+## Output: leader.json (cache / compat layer)
 Write to .mycompany/leader/leader.json with:
 
 - sessionId: "init-001"
@@ -607,9 +645,16 @@ Write to .mycompany/leader/leader.json with:
       completedAt: current timestamp,
       outputFiles: [list of key files]
     }]
-- dag[]: empty array
+- dag[]: empty array (optional cache snapshot only — agentflow is the authoritative task store and is also empty at init)
 - architectureLayers: group Workers into layers (L0_Config, L1_Foundation, L2_Business, L3_Pages)
 - designDecisions: 3-5 key architectural patterns observed
+
+## Output: agentflow namespace metadata
+For the same `agentflow_namespace_id`, push:
+- architectureLayers (mirror)
+- designDecisions (mirror)
+- Worker roster (id, title, scope, domain, target, files) — store per-worker under a stable key so they can be looked up later
+- Do NOT create any agentflow tasks at init time; existing code is captured as Worker baseline history, not as tasks.
 
 ## Infrastructure Workers
 For modules that don't belong to a specific business domain (utils/, config/, components/), create Workers with domain: false.
@@ -788,7 +833,7 @@ Before decomposing a new goal, Leader MUST:
           → 🆕 Create worker-payment-provider
 ```
 
-Output `overlapAnalysis` in leader.json:
+Write `overlapAnalysis` into namespace metadata, not `leader.json`:
 
 ```json
 {
@@ -807,35 +852,38 @@ Output `overlapAnalysis` in leader.json:
 ### Step 1 — Decompose
 
 1. Dispatch **leader** agent with user's goal + overlap analysis context.
-2. Leader produces a DAG of subtasks, each assigned to a domain Worker.
-3. Each subtask includes: description, dependencies, assignedWorker (MUST be an existing or newly-created Worker), expected output.
-4. DAG is written to `.mycompany/leader/leader.json`.
+2. Leader MUST call `agentflow.task_create` for each subtask. `leader.json` `dag[]` is an optional cache snapshot for HTML / Dashboard — agentflow is the source of truth.
+3. Each task includes: description, dependencies, assignedWorker (MUST be an existing or newly-created Worker), expected output.
+4. `architectureLayers` and `designDecisions` belong in **namespace metadata** (with optional mirror in `leader.json` for compat).
 
 **Leader Prompt Requirements:**
 
-The Leader agent MUST produce a leader.json that includes:
-- `overlapAnalysis` — which Workers are affected, any new Workers needed
-- `architectureLayers` — grouping Workers and tasks by layer
-- `designDecisions` — key architectural choices
+The Leader agent MUST produce metadata that includes:
+- `overlapAnalysis` — which Workers are affected, any new Workers needed (namespace metadata)
+- `architectureLayers` — grouping Workers and tasks by layer (namespace metadata)
+- `designDecisions` — key architectural choices (namespace metadata)
 - Each task MUST have **`acceptanceCriteria`** — a numbered checklist of concrete, verifiable outcomes
-- Assign each task to a domain Worker via `assignedWorker`
+- Each task MUST be created via `agentflow.task_create` with `namespace_id`, `task_id`, `title`, `assigned_worker`, and optional `description`, `acceptance_criteria`, `output_files`, `metadata`. `status` is **NOT** a free-form field to write; agentflow manages it.
 
-**Task Schema (required fields):**
+**Task Schema (agentflow — authoritative):**
 ```json
 {
   "taskId": "T1",
+  "namespace_id": "{from config.json}",
   "title": "接入微信登录",
   "description": "...",
-  "acceptanceCriteria": [
+  "acceptance_criteria": [
     "services/auth.js 新增 loginByWechatCode() 函数",
     "登录流程在模拟器中可走通"
   ],
   "dependencies": [],
-  "assignedWorker": "worker-auth",
+  "assigned_worker": "worker-auth",
   "status": "pending",
-  "outputFiles": ["services/auth.js", "api/auth.js"]
+  "output_files": ["services/auth.js", "api/auth.js"]
 }
 ```
+
+`leader.json` may mirror the same fields under camelCase (`taskId`, `assignedWorker`, `acceptanceCriteria`, `outputFiles`) for HTML/Dashboard rendering, but only `agentflow.update_task` (or equivalent MCP) may change `status`. A cached `status` in `leader.json` MUST be ignored if it disagrees with agentflow.
 
 ### Phase 1.5 — Visual DAG Confirmation (MANDATORY)
 
@@ -847,7 +895,9 @@ The Leader agent MUST produce a leader.json that includes:
    ```
    The script comes from the agent-hub project. If `sync-workers.cjs` is not in the project, copy it from `{agent-hub-path}/scripts/sync-workers.cjs`.
 
-2. **Sync DAG to hub**: For each task in dag[], call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`.
+2. **Sync task DAG to hub from agentflow**: Query the current task list from agentflow, then for each task call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`.
+   - `agentflow` is the source of truth for task existence, dependencies, and status
+   - `leader.json` may keep a cached `dag[]` snapshot for HTML/debug/compatibility, but hub sync must follow agentflow's current state when they differ
 
 3. **Open Dashboard**: Tell the user to open the team's Dashboard page:
    ```
@@ -855,28 +905,30 @@ The Leader agent MUST produce a leader.json that includes:
    ```
    They can see Workers, Task DAG, Locks, Playbooks, and Events all in one place.
 
-3. **Present to User**: Summarize: total Workers, domain vs infra breakdown, busy/idle count, pending tasks. Ask for confirmation.
+4. **Present to User**: Summarize: total Workers, domain vs infra breakdown, busy/idle count, pending tasks. Ask for confirmation.
 
 ### Phase 1.6 — Validation Gate (MANDATORY — before any Worker dispatch)
 
-**After Phase 1.5 and BEFORE entering Phase 2, run the validation script to ensure leader.json meets schema requirements.**
+**After Phase 1.5 and BEFORE entering Phase 2, run the validation script to ensure `leader.json` and local worker cache files meet schema requirements.**
 
 ```bash
 node .mycompany/scripts/validate.js
 ```
 
 **What it checks:**
-- All required top-level fields (sessionId, goal, status, workers, dag)
+- All required top-level cache fields in `leader.json` (sessionId, goal, status, workers; `dag` may exist as a cache snapshot)
 - Every worker has: id, title, scope, domain, files, status
 - No duplicate worker ids
-- Every task has: taskId, title, status, assignedWorker, dependencies, outputFiles
+- If `dag[]` cache is present, every cached task has: taskId, title, assignedWorker, dependencies, outputFiles
 - taskId matches pattern (T1, T2...)
-- Every task's assignedWorker exists in workers[]
-- No circular dependencies in DAG
+- Every cached task's assignedWorker exists in workers[]
+- No circular dependencies in the cached DAG snapshot
 - Every worker has a handbook.json AND experience.json in `.mycompany/workers/{id}/`
 - templates/handbook.json exists
 
-**If validation fails:** Fix the issues in leader.json (or re-dispatch Leader with the error list) and re-run validate.js. Do NOT proceed to Phase 2 until it passes.
+**Important:** validation of task lifecycle truth belongs to agentflow. `validate.js` only protects the local cache / compatibility layer from obvious breakage.
+
+**If validation fails:** Fix the issues in `leader.json` cache (or re-dispatch Leader with the error list) and re-run `validate.js`. Do NOT proceed to Phase 2 until it passes.
 
 **The validation script:** Copy `validate.js` from the skill directory to `.mycompany/scripts/validate.js` during init. The script is a standalone Node.js file — no dependencies, runs anywhere Node is available.
 
@@ -1001,35 +1053,36 @@ mcp__hub__hub_sync_dag({ business_code: "{从 config.json 读取}", task_id, tit
 
 ### Dispatch Rules (Git Sync Cycle)
 
-The entire Phase 2 is a **loop**: pull → claim → commit+push (lock) → dispatch → review → commit+push (save) → repeat.
+The entire Phase 2 is a **loop**: pull → sync task state → claim intent → commit+push (lock) → dispatch → review → commit+push (save) → repeat.
 
 ```
-┌─ git pull ──────────────────────┐
-│  Find ready tasks                │
-│  Claim them (update leader.json) │
-│  git commit + git push  ← LOCK  │
-│  ┌──────────────────────────┐    │
-│  │ Dispatch Worker (Agent)  │    │
-│  │ Worker completes         │    │
-│  │ Phase 2.5 review         │    │
-│  └──────────────────────────┘    │
-│  PASS → archive task             │
-│  Update leader.json              │
-│  git commit + git push  ← SAVE  │
-└──────────────────────────────────┘
+┌─ git pull ───────────────────────────────┐
+│  Read ready tasks from agentflow         │
+│  Claim execution intent in local cache   │
+│  git commit + git push  ← LOCK           │
+│  ┌──────────────────────────┐            │
+│  │ Dispatch Worker (Agent)  │            │
+│  │ Worker completes         │            │
+│  │ Phase 2.5 review         │            │
+│  └──────────────────────────┘            │
+│  PASS → sync completion to agentflow     │
+│  Update leader.json cache + worker state │
+│  git commit + git push  ← SAVE           │
+└──────────────────────────────────────────┘
 ```
 
-1. **`git pull`** — get latest leader.json
-2. **Sync all DAG tasks to hub** — for each task in dag[], call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`. This makes the Dashboard DAG tab live.
-3. For each ready task (status=pending, deps satisfied, no unexpired claim):
-   - **Claim the task**: set `claimedBy`, `claimedAt`, task `status: "in_progress"`
-   - **Set Worker busy**: set `workers[].status: "busy"`, `workers[].currentTask: taskId`
+1. **`git pull`** — get latest `leader.json` cache + worker metadata
+2. **Read current tasks from agentflow** — ready task means agentflow says `pending`, dependencies satisfied, and no active execution is already in progress for that task
+3. **Sync DAG to hub from agentflow** — for each current task, call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`. This makes the Dashboard DAG tab live.
+4. For each ready task:
+   - **Claim execution intent in cache**: write `claimedBy`, `claimedAt` into cached `leader.json` task entry if present, and set the assigned Worker's local `status: "busy"`, `currentTask: taskId`
+   - **Transition source-of-truth state in agentflow**: mark the task `in_progress` via MCP before dispatch
    - **Sync task to hub**: `mcp__hub__hub_sync_dag({ task_id, title, status: "in_progress", assigned_worker })`
-   - **`git commit + git push`** — lock acquisition (if push fails, abandon and try another task)
+   - **`git commit + git push`** — distributed lock / collaboration checkpoint (if push fails, pull latest state and re-evaluate the ready queue)
    - **Dispatch** the worker agent
-4. Dispatch up to **3 Workers in parallel**. Queue remaining.
-5. After Worker completes, read its report → proceed to Phase 2.5
-6. **After review**, sync completed tasks to hub: `mcp__hub__hub_sync_dag({ task_id, title, status: "completed", assigned_worker })`
+5. Dispatch up to **3 Workers in parallel**. Queue remaining.
+6. After Worker completes, read its report → proceed to Phase 2.5
+7. **After review**, sync the final task state to agentflow first, then mirror it to hub and `leader.json` cache
 
 ### Phase 2.5 — Review Gate (MANDATORY)
 
@@ -1039,14 +1092,15 @@ After each Worker finishes, the Reviewer MUST:
 2. **Read every changed file** — do not trust the Worker's summary alone
 3. **Check each acceptance criterion** against actual code changes
 4. **ALL pass** →
-   - Remove task from `dag[]`, append `historyEntry` to Worker's `history[]` in `leader/leader.json`
+   - Mark the task `completed` in agentflow via MCP; task lifecycle truth stays in agentflow
+   - Mirror the completion into `leader/leader.json` cache: update cached `dag[]` snapshot if present, append `historyEntry` to the Worker's `history[]` for compatibility / reporting
    - Set Worker `status: "idle"`, `currentTask: null`
    - Write review report to `.mycompany/tasks/completed.md`
    - **Check Worker's retrospective**: Did the Worker report new learnings? If yes, verify `.mycompany/workers/{workerId}/experience.md` was updated. If the Worker missed updating it, add a note for Leader.
    - **Check for repeated patterns**: Has this Worker or others failed the same criterion before? If ≥3 times, flag for `/agent-company reflect`.
-   - **`git commit + git push`** — persist review result
+   - **`git commit + git push`** — persist cache / review result
    - Loop back to Phase 2 for next batch
-5. **Any FAIL** → Keep task in DAG with `status: "pending"`, add `_reviewNotes` with feedback, set Worker `status: "idle"`, `currentTask: null`, re-dispatch Worker
+5. **Any FAIL** → Keep or return the task to the appropriate state in agentflow, write `_reviewNotes` feedback in the local cache if used, set Worker `status: "idle"`, `currentTask: null`, re-dispatch Worker
 
 **No reusability assessment.** Workers are persistent domain agents — they don't get deleted after tasks.
 

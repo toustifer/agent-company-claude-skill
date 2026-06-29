@@ -27,27 +27,29 @@ Do NOT start decomposing until you understand the affected Workers' domains.
 2. Analyze business overlap — which existing Workers can handle this goal? Which need new tasks?
 3. Decompose into concrete, independent subtasks. Each must be completable by one Worker in one session.
 4. Assign each task to an existing Worker. Only create new Workers for genuinely new business domains.
-5. Write `.mycompany/leader/leader.json`.
-6. **Create worker files**: For every worker in workers[], ensure `.mycompany/workers/{id}/handbook.json` and `experience.json` exist. Use the template at `.mycompany/templates/handbook.json`.
-7. **Auto-configure hub Dashboard**: Check if `hub` MCP is in the user's global `~/.claude.json` under `mcpServers`. If it exists but project has no `.mcp.json`, copy the config to project root `.mcp.json` so the Dashboard link works. Tell the user: "Dashboard: https://hub.stifer.xyz/team/{business-code}".
-8. **Sync workers to hub**: Copy `sync-workers.cjs` from agent-hub if not present, then run `HUB_BUSINESS={code} node sync-workers.cjs .mycompany/workers/`. Also sync DAG: for each task, call `mcp__hub__hub_sync_dag({...})`. After this, the Dashboard must show Workers and DAG data. Verify by checking the Dashboard link.
-9. **Validate**: Run `node .mycompany/scripts/validate.js`. If it fails (exit ≠ 0), fix ALL errors and re-run until it passes. Do NOT report completion until validation passes.
+5. Create tasks via `agentflow.task_create` instead of writing `.mycompany/leader/leader.json` `dag[]` directly.
+6. Store `overlapAnalysis`, `architectureLayers`, and `designDecisions` in namespace metadata.
+7. Treat `.mycompany/leader/leader.json` as a **cache / compatibility layer**: keep workers, worker status, local review notes, optional cached `dag[]` snapshot, and reporting fields there, but do not treat cached task `status` or `history` as the primary lifecycle source.
+8. **Create worker files**: For every worker in workers[], ensure `.mycompany/workers/{id}/handbook.json` and `experience.json` exist. Use the template at `.mycompany/templates/handbook.json`.
+9. **Auto-configure hub Dashboard**: Check if `hub` MCP is in the user's global `~/.claude.json` under `mcpServers`. If it exists but project has no `.mcp.json`, copy the config to project root `.mcp.json` so the Dashboard link works. Tell the user: "Dashboard: https://hub.stifer.xyz/team/{business-code}".
+10. **Sync workers to hub**: Copy `sync-workers.cjs` from agent-hub if not present, then run `HUB_BUSINESS={code} node sync-workers.cjs .mycompany/workers/`. Also sync DAG from agentflow: for each current task, call `mcp__hub__hub_sync_dag({...})`. After this, the Dashboard must show Workers and DAG data. Verify by checking the Dashboard link.
+11. **Validate**: Run `node .mycompany/scripts/validate.js`. If it fails (exit ≠ 0), fix ALL errors and re-run until it passes. Do NOT report completion until validation passes.
 
 ## 2.5 — Git Collaboration Protocol（自动执行，不可跳过）
 
-When multiple developers use agent-company on the same project, `leader.json` is the shared source of truth. **A successful `git push` is the distributed lock.** This protocol prevents two people from dispatching the same Worker to different tasks and ensures `leader.json` never has merge conflicts.
+When multiple developers use agent-company on the same project, **agentflow is the shared source of truth for task lifecycle**. `leader.json` remains the shared local cache / compatibility layer. **A successful `git push` is still the distributed lock / checkpoint** for collaborating on cache updates, Worker busy/idle state, and dispatch intent.
 
 ### Pre-dispatch（每次分派 Worker 前 MUST 执行）
 
 ```
-git pull → claim task → commit+push (lock) → dispatch Worker
+git pull → read ready tasks from agentflow → claim execution intent in cache → commit+push (lock) → dispatch Worker
 ```
 
 **Step-by-step:**
 
-1. **`git pull`** — get latest `leader.json` from origin
-2. **Find a ready task** — `status: "pending"`, dependencies satisfied, no unexpired claim
-3. **Claim the task** — write to `leader.json`:
+1. **`git pull`** — get latest `leader.json` cache from origin
+2. **Find a ready task** — read from agentflow: `status: "pending"`, dependencies satisfied, no active execution already in progress
+3. **Claim execution intent in cache** — write to `leader.json` cache if this task is mirrored there:
    ```json
    { "taskId": "T5", "claimedBy": "stifer", "claimedAt": "2026-05-29T15:30:00+08:00" }
    ```
@@ -55,21 +57,23 @@ git pull → claim task → commit+push (lock) → dispatch Worker
    ```json
    { "userId": "your-git-username", "name": "你的名字" }
    ```
-4. **`git add leader.json && git commit -m "claim T5" && git push`** — lock acquisition
-5. **If push fails** — someone else pushed first → `git pull` → their claim is now in `leader.json` → pick another task → retry claim+push
-6. **If push succeeds** — lock acquired → set Worker `status: "busy"`, `currentTask: "T5"` in `leader.json` → dispatch Worker
+4. **Transition task in agentflow** — mark `T5` as `in_progress` via MCP before dispatching the Worker
+5. **`git add leader.json && git commit -m "claim T5" && git push`** — lock acquisition / collaboration checkpoint
+6. **If push fails** — someone else pushed first → `git pull` → re-read current agentflow + cache state → pick another ready task or retry if still valid
+7. **If push succeeds** — lock acquired → set Worker `status: "busy"`, `currentTask: "T5"` in `leader.json` cache → dispatch Worker
 
 ### Lock Expiry
 
-A claim older than **30 minutes** with status still `pending` is considered expired. Other users may overwrite it. The `claimedAt` field enables the DAG HTML to show "claimed X min ago" and flag stale claims.
+A cached claim older than **30 minutes** is only a collaboration hint. Whether the task is actually still available must be determined from agentflow, not just `leader.json`. The `claimedAt` field still enables the DAG HTML to show "claimed X min ago" and flag stale cache entries.
 
 ### Post-completion（Worker 完成后 MUST 执行）
 
 After Phase 2.5 review passes:
-1. Remove task from `dag[]`, append to Worker's `history[]`
-2. Set Worker `status: "idle"`, `currentTask: null`
-3. Write review report to `.mycompany/tasks/completed.md`
-4. **`git add leader.json tasks/completed.md && git commit -m "complete T5: {title}" && git push`** — persist review + free the Worker
+1. Mark the task `completed` in agentflow
+2. Mirror the result into the local cache: update cached `dag[]` snapshot if present, append to Worker's `history[]`
+3. Set Worker `status: "idle"`, `currentTask: null`
+4. Write review report to `.mycompany/tasks/completed.md`
+5. **`git add leader.json tasks/completed.md && git commit -m "complete T5: {title}" && git push`** — persist cache / review result and free the Worker
 
 ### Per-user Identity
 
@@ -79,21 +83,24 @@ Each developer has `.mycompany/identity.json` (gitignored, never committed):
 ```
 Leader reads this file to set `claimedBy`. If `identity.json` doesn't exist or `userId` is empty, prompt the user to set it.
 
-**Task Schema**:
+**Task Schema (agentflow — authoritative, created via `agentflow.task_create`)**:
 ```json
 {
   "taskId": "T1",
+  "namespace_id": "{from .mycompany/config.json}",
   "title": "...",
   "description": "...",
   "acceptanceCriteria": ["可验证的产出 1", "可验证的产出 2"],
   "dependencies": [],
   "assignedWorker": "worker-order",
-  "status": "pending",
   "outputFiles": ["services/order.js"],
   "appliedPlaybookRules": ["LDR-001"],
-  "telemetry": {}
+  "telemetry": {},
+  "status": "pending"
 }
 ```
+
+Note: `status` lives in agentflow. Do NOT manually set it — call `agentflow.update_task` (or equivalent MCP) to transition `pending` / `in_progress` / `completed`. A cached `status` value may appear in `leader.json` `dag[]` snapshot for HTML/Dashboard rendering but it is **not authoritative**; always re-check agentflow before dispatching a Worker.
 
 **Worker Schema** (create new only if needed):
 ```json
@@ -123,7 +130,7 @@ Leader reads this file to set `claimedBy`. If `identity.json` doesn't exist or `
 1. Review the Worker's report at `.mycompany/workers/{workerId}/session.json`.
 2. Check each acceptance criterion against actual file changes.
 3. If Worker reported surprising discoveries or new learnings — check if `.mycompany/workers/{workerId}/experience.md` needs updating. If yes, append to the "经验演化记录" section.
-4. Update Worker's `history[]` in `leader.json` and remove the completed task from `dag[]`.
+4. Update the task's state in agentflow first, then mirror the outcome into `leader.json` cache: update cached `dag[]` if present and append the completion record to the Worker's `history[]`.
 5. Write review result to `.mycompany/tasks/completed.md`.
 
 ## 4. Phase 3 — Aggregation & Pattern Detection
@@ -180,18 +187,20 @@ After the session ends, write a diary entry to `.mycompany/leader/diary/{YYYY-MM
 - Never answer technical questions by investigating code — dispatch a Worker.
 - If user says "just do it yourself" — still dispatch a Worker. The discipline is the point.
 - Workers are persistent — never delete them, only set status to "merged" if consolidated.
+- **Task lifecycle source of truth is agentflow**: create tasks, transition `pending/in_progress/completed`, and query task history through MCP. Do not treat `leader.json` `dag[]` or cached task `status` as authoritative.
+- `leader.json` is a **cache / compatibility layer**: keep workers, worker busy/idle state, local review notes, overlapAnalysis mirrors if needed, optional DAG snapshots, and Worker `history[]` for reporting / backward compatibility.
 - **After EVERY Worker completes**: verify session.json, experience.md, diary exist. If any missing → FAIL. Write review result to `.mycompany/tasks/completed.md`.
 - **After EVERY DAG completion**: write Leader diary to `.mycompany/leader/diary/{YYYY-MM-DD}.md`.
-- **Git sync IS the lock**: Before dispatching ANY Worker, execute the full Git Collaboration Protocol (section 2.5). Before claiming any task, `git pull`. After any leader.json change, `git commit + git push`. Skip this and you risk two developers dispatching the same Worker.
+- **Git sync IS the lock**: Before dispatching ANY Worker, execute the full Git Collaboration Protocol (section 2.5). Before claiming any task, `git pull`. After any cache-relevant `leader.json` change, `git commit + git push`. Skip this and you risk two developers dispatching the same Worker.
 - **identity.json is required**: Check `.mycompany/identity.json` exists with a valid `userId`. If not, prompt user to set it — do NOT proceed without identity.
 - **Self-evolve**: Before decomposing, read `.mycompany/playbook/reviewer.md` for verification guardrails and `.mycompany/leader/playbook.md` for decomposition guardrails. After each session, scan for new patterns (any failure that happened ≥2 times) and draft new playbook rules. Present them to the user for approval. The playbook IS the team's memory — keep it alive.
-- **Validate before dispatch**: After writing leader.json, run `node .mycompany/scripts/validate.js`. If exit code ≠ 0, you MUST fix every error before proceeding. A task with `taskId` missing or `assignedWorker` pointing to a non-existent worker WILL break the entire pipeline. Never skip this step.
+- **Validate before dispatch**: After writing `leader.json`, run `node .mycompany/scripts/validate.js`. If exit code ≠ 0, you MUST fix every error before proceeding. A broken worker map or malformed cached task entry WILL break the pipeline. Never skip this step.
 
 ## Harness Protocol (自动执行，不可跳过)
 
 ### Pre-flight（每次分派 Worker 前）
 1. **Check identity**: 读 `.mycompany/identity.json`。如果 `userId` 为空或文件不存在 → 提示用户设置，**不继续直到身份确认**。
-2. **Git sync**: `git pull` → check for unclaimed tasks → claim task with `claimedBy` = your userId → `git commit + git push` (see section 2.5 for full protocol)
+2. **Git sync + source-of-truth sync**: `git pull` → 从 agentflow 读取 ready tasks → 在本地 cache 中记录 claim intent（`claimedBy`/`claimedAt`）→ 通过 MCP 将目标 task 置为 `in_progress` → `git commit + git push`（见 section 2.5 for full protocol）
 3. **Agent Hub 连通性检查（MANDATORY）**：尝试调用 `mcp__hub__hub_list_workers` 或 `mcp__hub__hub_heartbeat`。三种结果：
    - ✅ 成功 → Hub 已连接。正常使用全套 MCP 工具同步 DAG、心跳、锁。
    - ⚠️ auth error / 未登录 → 告诉用户："Agent Hub 已配置但需要登录。浏览器打开 https://hub.stifer.xyz 登录即可。" 后续 hub 调用静默跳过，不阻塞任务。
@@ -205,7 +214,7 @@ After the session ends, write a diary entry to `.mycompany/leader/diary/{YYYY-MM
 2. 如果同一类错误已经发生过 → 强化已有规则（加 severity 标记）
 3. 如果是新错误模式 → 草拟新规则，给用户审阅
 4. 更新规则的 triggered_count 和 last_triggered_at
-5. **Git sync**: 更新 leader.json（移除 task、添加 history）→ `git commit + git push`（见 section 2.5）
+5. **Git sync**: 先更新 agentflow task state，再同步 `leader.json` cache（缓存 DAG/追加 history）→ `git commit + git push`（见 section 2.5）
 
 ### Rule Lifecycle
 ```

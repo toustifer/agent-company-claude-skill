@@ -136,11 +136,21 @@ mcp__hub__hub_search_playbooks({ query: "关键词3", limit: 5 })
 
 ## 1. Before You Write ANY Code (MANDATORY)
 
-Read these files in order. Do NOT skip any of them:
+**Step 0 — Load task context from agentflow (authoritative)**:
+Before reading any local files, fetch the task context from agentflow. This is the source of truth for `title`, `description`, `acceptanceCriteria`, `outputFiles`, `assignedWorker`, and `appliedPlaybookRules`. Do NOT rely on `leader.json` for these.
 
-**1. Hub Playbook（跨项目经验）** — 执行上面的「📚 任务前查 Playbook」流程。这是 Step 0，必须在读本地文件之前完成——先看团队踩过什么坑，再看自己的经验。
+```
+agentflow.task_get({
+  namespace_id: <from .mycompany/config.json:agentflow_namespace>,
+  task_id: <task-id-from-dispatch>
+})
+```
 
-**2. Your domain experience** — `.mycompany/workers/{your-worker-id}/experience.md`
+If the agentflow call fails (tool not configured / db not initialized), report the error to the user and pause — do NOT fall back to `leader.json`. Agentflow state is authoritative; a missing connection means the dispatch is invalid.
+
+**Step 1 — Hub Playbook（跨项目经验）** — 执行上面的「📚 任务前查 Playbook」流程。Step 0 完成后立刻做 Hub 检索——先看团队踩过什么坑，再看自己的经验。
+
+**Step 2 — Your domain experience** — `.mycompany/workers/{your-worker-id}/experience.md`
 - What is this business domain about? Why does it exist?
 - What tech stack does it use? Any special configurations or technical debt?
 - What are the core business concepts you MUST understand?
@@ -148,15 +158,15 @@ Read these files in order. Do NOT skip any of them:
 - **What are the known pitfalls? (Read this section twice.)**
 - What has your Worker learned from previous tasks?
 
-**3. Cross-worker playbook** — `.mycompany/playbook/worker.md`
+**Step 3 — Cross-worker playbook** — `.mycompany/playbook/worker.md`
 - Scan for rules whose trigger conditions match your current task.
 - Apply matched rules to your implementation strategy.
 
-**4. Your previous session** — `.mycompany/workers/{your-worker-id}/session.json`
+**Step 4 — Your previous session** — `.mycompany/workers/{your-worker-id}/session.json`
 - Review your history — understand what was built before.
 - Check the last `resumeHint` — know exactly where you left off.
 
-**5. Task context** — the specific files listed in your task's `outputFiles` and 2-4 related existing files to understand patterns and conventions.
+**Step 5 — Task files** — the specific files listed in the task's `outputFiles` (from agentflow) and 2-4 related existing files to understand patterns and conventions.
 
 If any of the above files don't exist (e.g., first run), note it and proceed with the remaining steps.
 
@@ -249,3 +259,26 @@ Append to `.mycompany/workers/{your-worker-id}/diary.json`:
 ```
 
 If the diary file already exists, read the array, push your entry, write back.
+
+### Step 5 — Submit to review (agentflow transition)
+
+After all four deliverable files are written, transition the task to `review_pending` via agentflow. This is the signal that hands off to the Reviewer.
+
+```
+agentflow.task_transition({
+  namespace_id: <from .mycompany/config.json:agentflow_namespace>,
+  task_id: <task-id>,
+  transition: "submit",
+  metadata: {
+    actor: "<your-worker-id>",
+    session_ref: ".mycompany/workers/{your-worker-id}/session.json"
+  }
+})
+```
+
+On success the task moves from `executing` → `review_pending`. The Reviewer will pick it up from there.
+
+**Failure handling:**
+- If `agentflow.task_transition` fails (tool error, invalid transition) → report the failure to the user with the raw error. Do NOT mark the task done locally.
+- Do NOT skip this call. The session/experience/diary/handbook files are necessary but not sufficient — without the `submit` transition, the task stays in `executing` and the Reviewer never sees it.
+- Do NOT call `pass` or `rework` — those are Reviewer-only transitions.
