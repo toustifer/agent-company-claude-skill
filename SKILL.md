@@ -414,7 +414,7 @@ Before dispatching ANY Worker, the Reviewer MUST:
 1. **`git pull`** — get latest `leader.json` cache
 2. **Query agentflow for ready tasks** — agentflow is the source of truth: a task is ready if its status is `pending`, dependencies are satisfied, and no other user has it `in_progress`. Do NOT rely on a cached `status` field in `leader.json`.
 3. **Write claim intent in cache** — if the task is mirrored into `leader.json`, set `claimedBy` and `claimedAt` (ISO timestamp). Read `identity.json` for your `userId`. The cached fields are presentational / compatibility only.
-4. **Transition source-of-truth state**: call `agentflow.update_task({ task_id, status: "in_progress" })` via MCP.
+4. **Transition source-of-truth state**: call `agentflow.task_transition({ namespace_id, task_id, transition: "start", metadata: { actor: "<your-reviewer-id>", reason: "dispatch" } })` via MCP. This moves the task `assigned` → `executing` and is the canonical "I'm picking this up" signal — same `task_transition` interface used by Worker (`submit`) and Reviewer (`pass`/`rework`).
 5. **`git commit + git push`** — this is the lock acquisition for the cache update.
 6. **If push fails** (someone else pushed first) → `git pull` again → query agentflow again → find another ready task or retry if the agentflow state still allows it.
 7. **If push succeeds** → lock acquired → set Worker `status: "busy"`, `currentTask: taskId` in `leader.json` cache → dispatch Worker.
@@ -811,6 +811,57 @@ When creating a new Worker, initialize `.mycompany/workers/{id}/experience.md` f
 
 ---
 
+## Task Lifecycle State Machine
+
+Task lifecycle is owned by **agentflow** — every transition flows through the same MCP call: `agentflow.task_transition({ namespace_id, task_id, transition, metadata })`. `leader.json` cache only mirrors state for HTML rendering and never overrides agentflow.
+
+```
+                     ┌──────────────┐
+                     │  cancelled   │ ◀── cancel (Leader, any state)
+                     └──────────────┘
+                            ▲
+                            │ cancel
+                            │
+   ┌─────────┐  start  ┌────────────┐  submit ┌────────────────┐
+   │ assigned│────────▶│ executing  │────────▶│ review_pending │
+   └─────────┘  (L)    └────────────┘  (W)    └────────────────┘
+                            ▲   │                  │      │
+                            │   │                  │      │
+                            │   │ resume           │      │
+                            │   │ (L, from         │      │
+                            │   │  rework_needed)  │      │
+                            │   ▼                  │      │
+                            │ ┌──────────────────┐ │      │
+                            │ │ rework_needed    │◀┼──────┘
+                            │ └──────────────────┘ │ rework (R)
+                            └──────────────────────┘
+                                │
+                                │ pass (R)
+                                ▼
+                          ┌──────────┐
+                          │   done   │
+                          └──────────┘
+```
+
+(L) = Leader · (W) = Worker · (R) = Reviewer
+
+### Transitions and who invokes them
+
+| Transition | From → To | Invoked by | MCP call |
+|---|---|---|---|
+| `start`   | `assigned` → `executing`     | **Leader** (initial dispatch)        | `agentflow.task_transition({ transition: "start", ... })` |
+| `submit`  | `executing` → `review_pending` | **Worker** (done + deliverables written) | `agentflow.task_transition({ transition: "submit", ... })` |
+| `pass`    | `review_pending` → `done`    | **Reviewer** (all criteria pass)      | `agentflow.task_transition({ transition: "pass", ... })` |
+| `rework`  | `review_pending` → `rework_needed` | **Reviewer** (any criterion fails) | `agentflow.task_transition({ transition: "rework", ... })` |
+| `resume`  | `rework_needed` → `executing` | **Leader** (re-dispatch after rework)  | `agentflow.task_transition({ transition: "resume", ... })` |
+| `cancel`  | any → `cancelled`            | **Leader** (abort)                    | `agentflow.task_transition({ transition: "cancel", ... })` |
+
+**Enforcement.** The state machine is validated **inside agentflow** — illegal transitions (e.g. Worker calling `pass`, Reviewer calling `start`, a `submit` from `rework_needed`) are rejected at the MCP layer. The Leader, Worker, and Reviewer MUST each call only the transitions listed in their row above; the previous mix of `update_task({ status: "in_progress" })` for Leader dispatch and `task_transition` for Worker/Reviewer is no longer allowed — dispatch uses `transition: "start"`.
+
+**Naming convention.** All three roles now speak the same verb vocabulary (`start` / `submit` / `pass` / `rework` / `resume` / `cancel`) and the same interface (`agentflow.task_transition`). `metadata.actor` should always identify the calling role (`"leader"` / `"worker-<id>"` / `"reviewer-<id>"`).
+
+---
+
 ## Phase 1 — Leader Decomposition
 
 ### Step 0 — Business Overlap Analysis (MANDATORY when leader.json exists)
@@ -1076,7 +1127,7 @@ The entire Phase 2 is a **loop**: pull → sync task state → claim intent → 
 3. **Sync DAG to hub from agentflow** — for each current task, call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`. This makes the Dashboard DAG tab live.
 4. For each ready task:
    - **Claim execution intent in cache**: write `claimedBy`, `claimedAt` into cached `leader.json` task entry if present, and set the assigned Worker's local `status: "busy"`, `currentTask: taskId`
-   - **Transition source-of-truth state in agentflow**: mark the task `in_progress` via MCP before dispatch
+   - **Transition source-of-truth state in agentflow**: call `agentflow.task_transition({ namespace_id, task_id, transition: "start", metadata: { actor: "<your-leader-id>", reason: "dispatch" } })` — moves the task `assigned` → `executing`. This is the same `task_transition` interface Worker uses for `submit` and Reviewer uses for `pass`/`rework`. For re-dispatch after a `rework` verdict, use `transition: "resume"` (moves `rework_needed` → `executing`).
    - **Sync task to hub**: `mcp__hub__hub_sync_dag({ task_id, title, status: "in_progress", assigned_worker })`
    - **`git commit + git push`** — distributed lock / collaboration checkpoint (if push fails, pull latest state and re-evaluate the ready queue)
    - **Dispatch** the worker agent

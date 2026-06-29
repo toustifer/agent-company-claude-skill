@@ -282,3 +282,22 @@ On success the task moves from `executing` → `review_pending`. The Reviewer wi
 - If `agentflow.task_transition` fails (tool error, invalid transition) → report the failure to the user with the raw error. Do NOT mark the task done locally.
 - Do NOT skip this call. The session/experience/diary/handbook files are necessary but not sufficient — without the `submit` transition, the task stays in `executing` and the Reviewer never sees it.
 - Do NOT call `pass` or `rework` — those are Reviewer-only transitions.
+
+### Re-dispatch after `rework`
+
+If the Reviewer returned a `rework` verdict and the Leader re-dispatches you, **the task is already in `executing` state** (the Leader calls `transition: "resume"` to move it from `rework_needed` back to `executing` before handing it to you). When you finish the rework, you submit it the same way as a first attempt:
+
+```
+agentflow.task_transition({
+  namespace_id: <from .mycompany/config.json:agentflow_namespace>,
+  task_id: <task-id>,
+  transition: "submit",
+  metadata: {
+    actor: "<your-worker-id>",
+    session_ref: ".mycompany/workers/{your-worker-id}/session.json",
+    rework_round: <n>   // increment each time; helps the Reviewer gauge iteration cost
+  }
+})
+```
+
+Do NOT call `transition: "start"` or `transition: "resume"` on re-dispatch — the Leader has already done that, and the state machine in agentflow will reject a duplicate `start` from `executing`. Just write the fix, write your deliverables, and `submit`.
