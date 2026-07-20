@@ -1,0 +1,6 @@
+bin/agentflow.exe
+bin/agentflow-linux
+bin/node_modules/
+bin/package-lock.json
+*.pyc
+.DS_Store

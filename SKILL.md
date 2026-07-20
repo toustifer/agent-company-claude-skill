@@ -1,11 +1,23 @@
 ---
 name: agent-company
 description: Start a multi-Agent team with persistent domain Workers. Leader decomposes goals into tasks, assigns to domain Workers, Workers accumulate history. Use /agent-company "your goal" to start, or /agent-company resume to continue.
-argument-hint: "[goal | init | reset | fresh | review | reflect | update | upgrade | resume | status | lang zh/en]"
+argument-hint: "[goal | init | reset | fresh | review | reflect | update | upgrade | setup | resume | status | lang zh/en]"
 ---
 # /agent-company
 
 Start a virtual dev team — a Leader Agent breaks down your goal into tasks via DAG, distributes them to persistent domain Workers, and Workers execute independently with tool access. All state persists to `.mycompany/`, so sessions survive restarts.
+
+## Pre-flight: agentflow MCP
+
+**Before any agent-company operation**, verify `mcp__agentflow__*` tools are available. If they're missing, the skill cannot function — task state is managed by agentflow.
+
+If you don't see `mcp__agentflow__task_create` in the tool list, run:
+
+```
+/agent-company setup
+```
+
+This will configure the agentflow MCP server in `~/.claude.json`. See `SETUP.md` for manual instructions.
 
 ## Core Concept: Domain Workers
 
@@ -22,7 +34,31 @@ Each Worker:
 - Is **never deleted** — only merged or split
 - Accumulates a `history[]` of completed tasks (kept in `leader.json` cache for reporting / backward compatibility)
 - Is `idle` (available) or `busy` (executing a task)
-- **Task lifecycle lives in agentflow** (created via MCP, tracked as `pending` / `in_progress` / `completed`). `leader.json` may keep a cached DAG snapshot for HTML/Dashboard rendering, but the source of truth is agentflow. Completed tasks are persisted in agentflow; their summary may be mirrored into the Worker's local `history[]` for reporting.
+- **Task lifecycle lives in agentflow** (created via MCP; real states: `assigned` / `rework_needed` / `executing` / `review_pending` / `done` — **not** `pending`/`in_progress`/`completed`). `leader.json` may keep a cached DAG snapshot for HTML/Dashboard rendering, but the source of truth is agentflow. Done tasks are persisted in agentflow; their summary may be mirrored into the Worker's local `history[]` for reporting.
+
+### Skill-primary 派工（与 agentflow 契约对齐 — 唯一真相）
+
+agent-company **不得**把 `leader_tick` / BT `dispatch_task` 当成已开工，也 **不得**在未 spawn 真实 Agent 前调用 `task_transition(start)`。
+
+```text
+1. 选定 dag_id（多 open DAG 必须显式；单 open 可 single_auto）
+2. leader_tick / project_next_tasks（带 dag_id）— 只读建议
+3. task_prepare_start(namespace_id, task_id)
+     → launch.ticket issued；state 仍 assigned；worktree 就绪
+4. spawn 真实 Worker Agent（cwd = worktree_path）
+5. task_transition(start) + metadata:
+     launch.ticket
+     worker_agent_id = 真实 Agent subagent id   // 禁止 bt: 前缀
+     runtime.provider = "claude_code"
+     runtime.status   = "started"
+6. Worker implement / commit / submit
+7. Reviewer pass | rework
+```
+
+- **禁止**合成 `worker_agent_id`（如 `bt:...`）
+- **禁止**无 `dag_id` 在多 DAG 下盲调 `leader_tick` / 派工推进
+- `lifecycle_tick` 仅测试/诊断 glue，**不是** agent-company 生产 execute 主循环
+- Hub `status` 展示可映射为 `assigned`→pending 文案，但 MCP 调用必须用 agentflow 真实状态名
 
 ## Leader Responsibilities (MANDATORY)
 
@@ -149,7 +185,8 @@ One per major page. Thin wrappers that own page-level files.
   - `update` — **sync project with remote**. Runs `git pull` to get latest `leader.json` cache + code, syncs from agentflow, then `git push` any local changes. Use before starting work to ensure you have the latest state.
   - `review [taskId]` — **re-review a task or show review dashboard**. Without args: queries agentflow for all pending tasks and worker statuses. With `T5`: re-checks acceptance criteria against actual code, updates report.
   - `reflect` — **pattern detection & playbook generation**. Leader scans recent Worker retrospectives and review records for repeated patterns (≥3 same issues). Generates playbook drafts for user approval. Also checks Worker experience.md files for gaps. Requires user confirmation for any playbook changes.
-  - `upgrade` — **update the skill itself**. Runs `git pull` in `~/.claude/skills/agent-company/` to fetch the latest SKILL.md and agents. Use when the team releases new skill features.
+  - `upgrade` — **update the skill itself**. Runs `git pull` in `~/.claude/skills/agent-company/` to fetch the latest SKILL.md and agents. Use when the team releases new skill features. Also rebuilds agentflow if source is available.
+  - `setup` — **install & configure agentflow MCP server**. Builds the agentflow binary from source and adds it to `~/.claude.json`. Run this once after first cloning the skill repo, or whenever agentflow is updated. See `SETUP.md` for manual instructions.
   - `new "task goal"` — starts a **fresh session**, replacing existing agentflow tasks and resetting the `leader.json` cache snapshot
   - `resume` — restores the last session and continues unfinished tasks (reads from agentflow, mirrors into `leader.json` cache)
   - `status` — shows current session progress without starting work (queries agentflow live)
@@ -347,8 +384,11 @@ Language is stored in `.mycompany/config.json`:
 
 | Context | zh | en |
 |---------|----|----|
-| Status: pending | 待执行 | Pending |
-| Status: in_progress | 执行中 | In Progress |
+| Status: assigned（UI 可显示为 pending） | 待执行/已分配 | Assigned |
+| Status: rework_needed | 需返工 | Rework needed |
+| Status: executing（UI 可显示为 in_progress） | 执行中 | Executing |
+| Status: review_pending | 待审查 | Review pending |
+| Status: done（UI 可显示为 completed） | 已完成 | Done |
 | Status: idle | 已空闲 | Idle |
 | Status: busy | 执行中 | Busy |
 | Worker status label | Worker 状态 | Worker Status |
@@ -361,8 +401,8 @@ Language is stored in `.mycompany/config.json`:
 | Stats: workers | Workers | Workers |
 | Stats: idle | 已空闲 | Idle |
 | Stats: busy | 执行中 | Busy |
-| Stats: in_progress | 进行中 | In Progress |
-| Stats: pending | 待执行 | Pending |
+| Stats: executing | 进行中 | Executing |
+| Stats: assigned | 待执行 | Assigned |
 | Detail: description | 任务描述 | Description |
 | Detail: dependencies | 依赖任务 | Dependencies |
 | Detail: outputs | 产出文件 | Output Files |
@@ -378,7 +418,9 @@ Language is stored in `.mycompany/config.json`:
 
 ## Multi-User Collaboration (Git as Distributed Lock)
 
-When multiple people use `/agent-company` on the same project, they coordinate through the shared Git repository. **A successful `git push` is the lock** for the local cache (`leader.json`); however, **task availability and lifecycle itself live in agentflow**, so the canonical "is T5 still claimable?" answer always comes from a fresh agentflow query — not from a cached `status: "pending"` field.
+When multiple people use `/agent-company` on the same project, they coordinate through the shared Git repository. **A successful `git push` is the lock** for the local cache (`leader.json`); however, **task availability and lifecycle itself live in agentflow**, so the canonical "is T5 still claimable?" answer always comes from a fresh agentflow query — not from a cached UI status field.
+
+**DAG 焦点：** 多 open primary DAG 时，claim/dispatch 必须先锁定 `dag_id`（写入 `.mycompany/config.json` 的 `focused_dag_id` 或会话内显式携带）。无 `dag_id` 不得 `leader_tick` / 派工推进。
 
 ### How It Works
 
@@ -386,44 +428,69 @@ When multiple people use `/agent-company` on the same project, they coordinate t
 User A                          Git Remote                    User B
   │                                │                            │
   │ git pull                       │                            │
-  │ query agentflow ─────────────► │  T5 = pending              │
+  │ resolve dag_id                 │                            │
+  │ query agentflow ─────────────► │  T5 = assigned             │
   │                                │              git pull ──── │
   │                                │    query agentflow ► T5 ok │
-  │                                │                            │
-  │ claim T5 in agentflow          │                            │
-  │ mirror claim intent into       │                            │
-  │   leader.json cache            │                            │
+  │ cache claim intent             │                            │
   │ git commit + push ──────────▶  │  ✅ accepted               │
   │                                │                            │
-  │                                │              git pull ──── │
-  │                                │  T5 = claimedBy: "stifer"  │
-  │                                │  ← "已被领走"               │
+  │ prepare_start → spawn Agent    │              git pull ──── │
+  │ transition(start)+ticket+id    │  T5 claimedBy: "stifer"    │
+  │ T5 = executing                 │  ← "已被领走"               │
   │                                │                            │
   │ ... work on T5 ...             │                            │
-  │ mark completed in agentflow    │                            │
+  │ submit → pass → done           │                            │
   │ mirror to leader.json cache    │                            │
   │ git push ──────────────────▶   │  ✅                        │
   │                                │              git pull ──── │
-  │                                │  T5 ✅, T10 unlocked       │
+  │                                │  T5 done, T10 unlocked     │
 ```
 
-### Claim Protocol (Phase 2 updated)
+### Claim + Skill-primary Dispatch Protocol (Phase 2)
 
-Before dispatching ANY Worker, the Reviewer MUST:
+Before dispatching ANY Worker, the **Leader** MUST follow this order. **Never** call `task_transition(start)` before a real Agent is spawned.
 
 1. **`git pull`** — get latest `leader.json` cache
-2. **Query agentflow for ready tasks** — agentflow is the source of truth: a task is ready if its status is `pending`, dependencies are satisfied, and no other user has it `in_progress`. Do NOT rely on a cached `status` field in `leader.json`.
-3. **Write claim intent in cache** — if the task is mirrored into `leader.json`, set `claimedBy` and `claimedAt` (ISO timestamp). Read `identity.json` for your `userId`. The cached fields are presentational / compatibility only.
-4. **Transition source-of-truth state**: call `agentflow.task_transition({ namespace_id, task_id, transition: "start", metadata: { actor: "<your-reviewer-id>", reason: "dispatch" } })` via MCP. This moves the task `assigned` → `executing` and is the canonical "I'm picking this up" signal — same `task_transition` interface used by Worker (`submit`) and Reviewer (`pass`/`rework`).
-5. **`git commit + git push`** — this is the lock acquisition for the cache update.
-6. **If push fails** (someone else pushed first) → `git pull` again → query agentflow again → find another ready task or retry if the agentflow state still allows it.
-7. **If push succeeds** → lock acquired → set Worker `status: "busy"`, `currentTask: taskId` in `leader.json` cache → dispatch Worker.
+2. **Resolve `dag_id`**
+   - Read `.mycompany/config.json` `focused_dag_id` if set
+   - Else `mcp__agentflow__dag_list`：仅 1 条 open primary → 用它；多条 → 向用户确认或要求 `/agent-company` 先选定 DAG，**禁止盲派**
+3. **Query agentflow for ready tasks** — source of truth:
+   - Prefer `mcp__agentflow__leader_tick(namespace_id, dag_id)` or `project_next_tasks` filtered to that DAG
+   - Or `task_list({ states: ["assigned", "rework_needed"] })` then filter `dag_id`
+   - Ready = `assigned` or `rework_needed`, deps satisfied, and **not** already `executing` by someone else
+   - Do **not** rely on cached `status` in `leader.json`
+4. **Write claim intent in cache** — set `claimedBy` / `claimedAt` (ISO) from `identity.json.userId`. Cache-only; not agentflow state.
+5. **`git commit + git push`** — multi-user collaboration lock for the claim intent.
+   - Push fails → `git pull` → re-query agentflow → pick another ready task or abort
+6. **`task_prepare_start(namespace_id, task_id)`**
+   - Issues `launch.ticket`; creates/repairs worktree
+   - **State stays `assigned` (or rework path still not executing)** — prepare ≠ start
+   - Read return: `worktree_path`, `launch_ticket` / `worker_launch`, `prompt_template`
+7. **Spawn real Worker Agent**
+   - `Agent({ description, prompt, cwd/isolation → worktree_path })`
+   - Capture the **real** subagent id as `worker_agent_id`
+8. **`task_transition(start)`** with required metadata (engine-enforced):
+   ```text
+   launch.ticket          = prepare 返回的 ticket
+   worker_agent_id        = 真实 Agent id（禁止 bt:）
+   runtime.provider       = "claude_code"
+   runtime.status         = "started"
+   actor_role             = "leader"
+   ```
+   - This is the canonical agentflow lock: `assigned` → `executing`
+9. **Post-start bookkeeping**
+   - Set Worker `status: "busy"`, `currentTask: taskId` in `leader.json` cache
+   - `hub_sync_dag` with agentflow-aligned status (prefer `executing`; hub UI may map labels)
+   - `git commit + push` cache update
+
+**Rework re-dispatch：** Reviewer `rework` 后 task 为 `rework_needed`。再次派工仍走 **prepare_start → spawn → start**（查 `available_transitions`；若引擎提供 `resume` 且列出可用，按列表执行，但 **仍禁止无 spawn 的假 start**）。
 
 ### Lock Expiry
 
-A cached `claimedAt` older than **30 minutes** is **only a UI / collaboration hint**. Whether the task is still actually available must be re-verified through agentflow — a stale `claimedBy` in `leader.json` does NOT mean the task is locked if agentflow has already moved it to `in_progress` (by someone else) or `completed`.
+A cached `claimedAt` older than **30 minutes** is **only a UI / collaboration hint**. Re-verify via agentflow — a stale `claimedBy` does **not** mean locked if agentflow is still `assigned`/`rework_needed`, and does **not** unlock if agentflow is already `executing`/`review_pending`/`done`.
 
-The `claimedAt` field still lets the DAG HTML show "claimed X min ago" and flag stale cache entries, but the authoritative lock is agentflow's task state.
+Authoritative lock = agentflow task state after successful `start` (with real `worker_agent_id` + consumed ticket). Git push locks only the **claim intent cache**.
 
 ### Task schema (in agentflow)
 
@@ -432,13 +499,14 @@ The authoritative task record lives in agentflow. `leader.json` may mirror the f
 ```json
 {
   "taskId": "T5",
+  "dagId": "dag-main",
   "claimedBy": "stifer",
   "claimedAt": "2026-05-22T15:30:00+08:00",
   "assignedWorker": "worker-order"
 }
 ```
 
-A task's `status` (`pending` / `in_progress` / `completed`) exists **only** in agentflow and is set via MCP — never hand-edited in cache files.
+A task's `status` (`assigned` / `rework_needed` / `executing` / `review_pending` / `done` / …) exists **only** in agentflow and is set via MCP — never hand-edited in cache files.
 
 ### Per-user identity
 
@@ -811,140 +879,76 @@ When creating a new Worker, initialize `.mycompany/workers/{id}/experience.md` f
 
 ---
 
-## Task Lifecycle State Machine
+## Task Lifecycle (agentflow 马尔可夫预言机)
 
-Task lifecycle is owned by **agentflow** — every transition flows through the same MCP call: `agentflow.task_transition({ namespace_id, task_id, transition, metadata })`. `leader.json` cache only mirrors state for HTML rendering and never overrides agentflow.
+Task 状态由 **agentflow** 管理。当前状态确定可执行操作——不需要记忆状态机图。
 
+**唯一规则：每次操作前，先查询。**
 ```
-                     ┌──────────────┐
-                     │  cancelled   │ ◀── cancel (Leader, any state)
-                     └──────────────┘
-                            ▲
-                            │ cancel
-                            │
-   ┌─────────┐  start  ┌────────────┐  submit ┌────────────────┐
-   │ assigned│────────▶│ executing  │────────▶│ review_pending │
-   └─────────┘  (L)    └────────────┘  (W)    └────────────────┘
-                            ▲   │                  │      │
-                            │   │                  │      │
-                            │   │ resume           │      │
-                            │   │ (L, from         │      │
-                            │   │  rework_needed)  │      │
-                            │   ▼                  │      │
-                            │ ┌──────────────────┐ │      │
-                            │ │ rework_needed    │◀┼──────┘
-                            │ └──────────────────┘ │ rework (R)
-                            └──────────────────────┘
-                                │
-                                │ pass (R)
-                                ▼
-                          ┌──────────┐
-                          │   done   │
-                          └──────────┘
+mcp__agentflow__task_get({ namespace_id, task_id }) → available_transitions
 ```
+`available_transitions` 直接告诉你从当前状态可以做什么，每条包含 `{ transition, role, to_state, hint }`。你的角色（leader/worker/reviewer）只能执行列表中 `role` 匹配的操作。
 
-(L) = Leader · (W) = Worker · (R) = Reviewer
+**真实状态名（MCP 必须用这些，不要写 pending/in_progress/completed）：**
 
-### Transitions and who invokes them
+| state | 含义 | 典型下一步 |
+|---|---|---|
+| `assigned` | 已分配、未开工 | `prepare_start` → spawn → `start` |
+| `rework_needed` | 审查打回 | 同上再派工 |
+| `executing` | 真实 Agent 已 start | worker `submit` |
+| `review_pending` | 待审查 | reviewer `pass` / `rework` |
+| `done` | 完成 | 无 |
 
-| Transition | From → To | Invoked by | MCP call |
-|---|---|---|---|
-| `start`   | `assigned` → `executing`     | **Leader** (initial dispatch)        | `agentflow.task_transition({ transition: "start", ... })` |
-| `submit`  | `executing` → `review_pending` | **Worker** (done + deliverables written) | `agentflow.task_transition({ transition: "submit", ... })` |
-| `pass`    | `review_pending` → `done`    | **Reviewer** (all criteria pass)      | `agentflow.task_transition({ transition: "pass", ... })` |
-| `rework`  | `review_pending` → `rework_needed` | **Reviewer** (any criterion fails) | `agentflow.task_transition({ transition: "rework", ... })` |
-| `resume`  | `rework_needed` → `executing` | **Leader** (re-dispatch after rework)  | `agentflow.task_transition({ transition: "resume", ... })` |
-| `cancel`  | any → `cancelled`            | **Leader** (abort)                    | `agentflow.task_transition({ transition: "cancel", ... })` |
+**状态转换：** `mcp__agentflow__task_transition({ namespace_id, task_id, transition, actor_role, metadata? })`
 
-**Enforcement.** The state machine is validated **inside agentflow** — illegal transitions (e.g. Worker calling `pass`, Reviewer calling `start`, a `submit` from `rework_needed`) are rejected at the MCP layer. The Leader, Worker, and Reviewer MUST each call only the transitions listed in their row above; the previous mix of `update_task({ status: "in_progress" })` for Leader dispatch and `task_transition` for Worker/Reviewer is no longer allowed — dispatch uses `transition: "start"`.
-
-**Naming convention.** All three roles now speak the same verb vocabulary (`start` / `submit` / `pass` / `rework` / `resume` / `cancel`) and the same interface (`agentflow.task_transition`). `metadata.actor` should always identify the calling role (`"leader"` / `"worker-<id>"` / `"reviewer-<id>"`).
+- `start` **必须**带 `launch.ticket` + 真实 `worker_agent_id` + `runtime.provider` + `runtime.status=started`
+- `prepare_start` **不是** transition；它是独立 MCP 工具，且 **不会** 把 state 改成 executing
+- agentflow 内部执行全部验证（非法转换、角色越权、缺 ticket/假 agent id 均拒绝）
+- agentflow 是唯一真实数据源；`leader.json` 仅为 Dashboard 缓存
 
 ---
 
+
 ## Phase 1 — Leader Decomposition
 
-### Step 0 — Business Overlap Analysis (MANDATORY when leader.json exists)
+### Step 0 — Overlap Analysis（若 leader.json 存在则必须执行）
 
-Before decomposing a new goal, Leader MUST:
+Leader 须：
+1. 读取 `docs/modules/*.md` 和 `.mycompany/leader/leader.json` workers[]
+2. 对每个新需求分析命中现有 Worker 还是需要新建 Worker
+3. 将 `overlapAnalysis` 写入 **namespace metadata**（非 leader.json）
 
-1. **Read existing module docs** — `docs/modules/*.md`
-2. **Read current Workers** — `.mycompany/leader/leader.json` workers[] — what domains exist?
-3. **Analyze overlap** — for each requirement in the new goal:
+### Step 1 — 拆解
 
-```
-新需求: "接入真实微信登录"
-    │
-    ├─ Which Worker handles auth? → check workers[].files for auth-related files
-    │     → worker-auth exists with files: services/auth.js, api/auth.js
-    │     → ✅ Assign to existing worker-auth
-    │
-    └─ Any NEW domain? → new payment provider integration
-          → No existing Worker covers this
-          → 🆕 Create worker-payment-provider
-```
+1. 派发 **Leader** 子代理，携带用户目标 + overlap 上下文
+2. Leader **必须**对每个子任务调用 `mcp__agentflow__task_create`。**绝不**使用本地 `TaskCreate` 工具创建 agentflow 任务
+3. `leader.json` dag[] 仅为可选的 Dashboard 缓存快照
 
-Write `overlapAnalysis` into namespace metadata, not `leader.json`:
+**Leader Prompt 要求：**
+- `overlapAnalysis`、`architectureLayers`、`designDecisions` 写入 namespace metadata
+- 每个 task 必须有 `acceptance_criteria`（可验证的具体清单）
+- 每个 task 必须通过 `mcp__agentflow__task_create` 创建，包含 `namespace_id`、`id`、`title`、`assigned_worker`，可选 `description`、`acceptance_criteria`、`output_files`、`metadata`
 
+**agentflow Task Schema：**
 ```json
 {
-  "overlapAnalysis": {
-    "analyzedAt": "ISO timestamp",
-    "affectedWorkers": [
-      {"workerId": "worker-auth", "how": "扩展 login 流程接入真实 wx.login"}
-    ],
-    "newWorkersNeeded": [
-      {"id": "worker-payment", "title": "支付服务", "reason": "需接入微信支付"}
-    ]
-  }
-}
-```
-
-### Step 1 — Decompose
-
-1. Dispatch **leader** agent with user's goal + overlap analysis context.
-2. Leader MUST call `agentflow.task_create` for each subtask. `leader.json` `dag[]` is an optional cache snapshot for HTML / Dashboard — agentflow is the source of truth.
-3. Each task includes: description, dependencies, assignedWorker (MUST be an existing or newly-created Worker), expected output.
-4. `architectureLayers` and `designDecisions` belong in **namespace metadata** (with optional mirror in `leader.json` for compat).
-
-**Leader Prompt Requirements:**
-
-The Leader agent MUST produce metadata that includes:
-- `overlapAnalysis` — which Workers are affected, any new Workers needed (namespace metadata)
-- `architectureLayers` — grouping Workers and tasks by layer (namespace metadata)
-- `designDecisions` — key architectural choices (namespace metadata)
-- Each task MUST have **`acceptanceCriteria`** — a numbered checklist of concrete, verifiable outcomes
-- Each task MUST be created via `agentflow.task_create` with `namespace_id`, `task_id`, `title`, `assigned_worker`, and optional `description`, `acceptance_criteria`, `output_files`, `metadata`. `status` is **NOT** a free-form field to write; agentflow manages it.
-
-**Task Schema (agentflow — authoritative):**
-```json
-{
-  "taskId": "T1",
-  "namespace_id": "{from config.json}",
+  "namespace_id": "{从 config.json business_code}",
+  "id": "T1",
   "title": "接入微信登录",
   "description": "...",
-  "acceptance_criteria": [
-    "services/auth.js 新增 loginByWechatCode() 函数",
-    "登录流程在模拟器中可走通"
-  ],
-  "dependencies": [],
   "assigned_worker": "worker-auth",
-  "status": "pending",
-  "output_files": ["services/auth.js", "api/auth.js"]
+  "acceptance_criteria": ["services/auth.js 新增 loginByWechatCode()", "登录流程可走通"],
+  "output_files": ["services/auth.js", "api/auth.js"],
+  "metadata": { "dependencies": "T0", "module": "auth" }
 }
 ```
 
-`leader.json` may mirror the same fields under camelCase (`taskId`, `assignedWorker`, `acceptanceCriteria`, `outputFiles`) for HTML/Dashboard rendering, but only `agentflow.update_task` (or equivalent MCP) may change `status`. A cached `status` in `leader.json` MUST be ignored if it disagrees with agentflow.
+### Phase 1.5 — DAG 可视化确认（必须）
 
-### Phase 1.5 — Visual DAG Confirmation (MANDATORY)
-
-**Purpose:** Let the user visually verify the task decomposition and Worker overview before any code is written.
-
-1. **Sync Workers to hub**: Run the sync script to push all worker metadata to hub:
-   ```bash
-   HUB_BUSINESS={business-code} node scripts/sync-workers.cjs .mycompany/workers/
-   ```
-   The script comes from the agent-hub project. If `sync-workers.cjs` is not in the project, copy it from `{agent-hub-path}/scripts/sync-workers.cjs`.
+1. 同步 Workers 到 hub：`HUB_BUSINESS={bc} node scripts/sync-workers.cjs .mycompany/workers/`
+2. 从 agentflow 查询当前 task 列表，对每个 task 调用 `mcp__hub__hub_sync_dag`
+3. 引导用户打开 Dashboard：`https://hub.stifer.xyz/team/{business-code}`
+4. 总结 Worker 总数、领域分布、待处理任务数，请求用户确认
 
 2. **Sync task DAG to hub from agentflow**: Query the current task list from agentflow, then for each task call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`.
    - `agentflow` is the source of truth for task existence, dependencies, and status
@@ -985,177 +989,113 @@ node .mycompany/scripts/validate.js
 
 ## Phase 2 — Worker Execution
 
-### Worker Prompt Template
+### Worker 派发
 
-Every Worker agent MUST be dispatched with the `agents/worker.md` system prompt. The dispatch prompt MUST include:
+每个 Worker 子代理必须使用 `agents/worker.md` 系统提示（它会自动加载 `agents/base.md` 共享规则）。派发提示需包含：
 
 ```
 ## Task: {taskId} — {title}
 
 ### Your Identity
-You are the **{workerId}** domain expert. Your Worker ID is `{workerId}`.
+你是 **{workerId}** 领域专家。
 
 ### Context
-{2-3 sentences about the project and this task}
+{2-3 句项目背景和任务描述}
 
 ### What to Do
-{Concrete implementation instructions}
+{具体实现指令}
 
-### Acceptance Criteria (MUST satisfy ALL)
-{Numbered list}
+### Acceptance Criteria（必须全部满足）
+{编号清单}
 
 ### Files You Will Touch
-{outputFiles list}
+{outputFiles 列表}
 
 ### Constraints
-- Follow existing code patterns
-- Do NOT modify files outside outputFiles unless necessary
-- Write production-quality code
-- Write NO comments unless the WHY is non-obvious
-- Follow the workflow defined in your system prompt: Load → Execute → Self-verify → Write session → Update experience → Write diary
+{相关约束}
 ```
 
-### ⚠️ MANDATORY: Post-Completion Logging (MUST include in EVERY dispatch)
+### Reviewer 派发（Phase 2.5）
 
-After the task-specific instructions above, EVERY dispatch prompt MUST end with:
+每个 Reviewer 子代理使用 `agents/reviewer.md` 系统提示。派发提示包含 taskId、workerId、项目背景。
 
+### Post-Completion Logging（每次派发必须包含）
+
+Worker 派发提示结尾必须包含：
 ```
-### 📋 完成后必须做（不可跳过）
-
-1. 写 session 报告到 `.mycompany/workers/{workerId}/session.json`
-2. 如有新发现，更新 `.mycompany/workers/{workerId}/experience.md`
-3. 写 diary 到 `.mycompany/workers/{workerId}/diary/{YYYY-MM-DD}.md`
+### 完成后必须做（不可跳过）
+1. 写 session 报告到 .mycompany/workers/{workerId}/session.json
+2. 如有新发现，更新 .mycompany/workers/{workerId}/experience.md
+3. 写 diary 到 .mycompany/workers/{workerId}/diary/{YYYY-MM-DD}.md
 ```
+以上 3 项缺一则任务视为未完成，Reviewer 必须标记 FAIL。
 
-**If a Worker completes a task but does NOT produce these 3 artifacts, the task is NOT considered done.** The Reviewer will mark it FAIL in Phase 2.5 regardless of code quality.
+### Hub 集成概要
 
-### 🔗 agent-hub 联动（v2.0，MUST include in EVERY dispatch）
+- **Leader 派发前**：检查 hub 可达性（`hub_list_workers`），区分已连接/未登录/未配置三种状态
+- **未连接时**：触发 Phase 0 引导流程（用户选 [1] 自动配置 / [2] 跳过），后续 hub 调用静默跳过
+- **成员检查**：`hub_list_my_businesses` 验证 business_code 是否在列表中，不在则引导发送链接请求
+- **Leader start 成功后**：`mcp__hub__hub_sync_dag({ task_id, title, status: "executing", assigned_worker })`（若 hub 只认旧标签，可映射展示，但 agentflow 侧必须是 executing）
+- **Worker prompt 中必须追加 hub 同步指令**（见 `agents/base.md`）
+- `.mcp.json` 含本机绝对路径 → 必须 `.gitignore`，跨机器自动修正
+- 编辑完成后：`mcp__hub__hub_release_lock({ holder_token })`
+- 任务 `done` 时：`mcp__hub__hub_sync_dag({ task_id, title, status: "done", assigned_worker })`
+- 重要操作：`mcp__hub__hub_append_event({ actor, event_type: "task.completed", payload: { task_id } })`
+- 新模式/踩坑：`mcp__hub__hub_create_playbook(...)`
 
-如果项目已接入 agent-hub（`.mcp.json` 或 `~/.claude.json` 中配置了 `hub` MCP Server），Leader 和 Worker 必须通过 MCP 工具同步状态。
+### Dispatch Rules（Skill-primary）
 
-**hub 未登录时工具调用会返回错误提示，此时跳过同步即可——不要阻塞任务执行。**
+Phase 2 循环：
 
-### Pre-flight Hub 连通性检查（MANDATORY — Leader 每次启动时执行）
-
-Leader 在 Phase 1 开始分派任务前，**必须先检查 hub 是否可达**，并区分三种状态：
-
-```
-调用 mcp__hub__hub_list_workers 或 hub_heartbeat
-  │
-  ├─ 成功返回 → ✅ Hub 已连接。正常使用全套 MCP 工具同步。
-  │
-  ├─ 返回 "未登录" / auth error → ⚠️ Hub 已配置但未登录。
-  │   告诉用户："Agent Hub 已配置但需要登录。在浏览器打开
-  │   https://hub.stifer.xyz 登录后即可同步。"
-  │   后续所有 hub MCP 调用静默跳过。
-  │
-  └─ 返回 "no such tool" / MCP server not found → ❌ Hub MCP 未配置。
-      触发 Phase 0 的 Agent Hub 连接引导（选项 [1][2][3]）。
-      在用户完成配置之前，后续所有 hub MCP 调用静默跳过。
-```
-
-**关键原则**：无论 hub 是否可用，任务执行都不应被阻塞。但 Leader **必须**明确告知用户当前 hub 状态，不允许"不知道连没连，反正没报错"的灰色状态。
-
-### Hub 成员检查（MANDATORY — hub 连通后执行）
-
-Hub 连通检查通过后，Leader **必须**验证当前用户是否已是该 business 的成员：
-
-1. 调用 `mcp__hub__hub_list_my_businesses` 获取用户已加入的业务列表
-2. 从 `.mycompany/config.json` 读取 `business_code`
-3. 检查 `business_code` 是否在返回列表中：
-   - **在列表中** → ✅ 已是成员，正常进行
-   - **不在列表中** → 展示引导：
-   ```
-   ╔══════════════════════════════════════════════════════════════╗
-   ║  🔒 你尚未加入 "{business_code}" 项目                        ║
-   ║                                                              ║
-   ║  该项目已在 Agent Hub 注册。加入后可以同步任务、锁、         ║
-   ║  Worker 状态，与团队成员协作。                                ║
-   ║                                                              ║
-   ║  [1] 发送链接请求（管理员审批后即可加入）                    ║
-   ║  [2] 跳过，离线工作（不同步 hub）                            ║
-   ╚══════════════════════════════════════════════════════════════╝
-   ```
-4. 用户选 [1]：调用 `mcp__hub__hub_create_link_request({ business_code: "{bc}", device_info: "{\"host\":\"{hostname}\",\"worker_id\":\"leader\"}" })`，然后告知用户："链接请求已发送！管理员需要在 https://hub.stifer.xyz/team/{bc} 审批。审批通过后我会自动检测到。"
-5. 用户选 [2]：跳过所有 hub MCP 调用，不影响任务执行。提醒用户随时可以通过 `mcp__hub__hub_create_link_request` 重新请求。
-6. **后续每次 Phase 1 开始时，重新检查成员状态**——可能已被批准
-
-### 跨机器路径适配
-
-`.mcp.json` 中的 `args` 路径是本机绝对路径。如果项目 `.mcp.json` 已在 `.gitignore` 中，每台机器自己生成，无此问题。如果尚未 gitignore，Leader 在检测到路径指向不存在的文件时（当前机器 ≠ 生成机器），提示用户并自动修正。
-
-**Leader 派发前**：
-```
-mcp__hub__hub_sync_dag({ business_code: "{从 config.json 读取}", task_id, title, status: "in_progress", assigned_worker })
+```text
+pull → resolve dag_id → query agentflow → cache claim → push
+  → prepare_start → spawn real Agent → transition(start)+ticket+ids
+  → hub_sync(executing) → monitor → review → push
 ```
 
-**Worker prompt 中必须追加**：
-```
-### 🔗 agent-hub 同步（如果 hub MCP 可用）
-# business_code 从 .mycompany/config.json 的 business_code 字段读取
+1. **`git pull`** — 最新 leader.json 缓存 + worker 状态
+2. **Resolve `dag_id`** — 多 open DAG 必须显式；写入/读取 `focused_dag_id`；禁止无 id 推进
+3. **查询 agentflow**
+   - `leader_tick(namespace_id, dag_id)` 或 `task_list({ states: ["assigned","rework_needed"] })` 再按 `dag_id` 过滤
+   - **不要**把 `leader_tick` 的 next 当成 already started
+4. **Sync hub（可选）** — 就绪任务可先同步为 `assigned`
+5. **对每个就绪 task 严格按序：**
+   1. `task_get` 确认 state + `available_transitions`
+   2. cache `claimedBy`/`claimedAt` → `git commit+push`（失败则换任务）
+   3. `task_prepare_start` → 拿 ticket + `worktree_path`（state 仍 assigned）
+   4. **spawn 真实 Agent**（cwd=worktree）
+   5. `task_transition(start)` + `launch.ticket` + real `worker_agent_id` + `runtime.provider` + `runtime.status=started`
+   6. Worker cache → `busy`；`hub_sync_dag(status=executing)`；再 push
+6. 最多并行 **3** 个 Worker（且同一 shared worktree/branch 上不要假装可并行写）
+7. Worker `submit` 后 → Phase 2.5 Review
+8. Review 后先 agentflow transition，再 mirror cache + hub + push
 
-1. 任务开始时：mcp__hub__hub_heartbeat({ business_code: "{bc}", worker_id: "{workerId}", version: "1.0.0" })
-2. 编辑文件前：mcp__hub__hub_acquire_lock({ business_code: "{bc}", resource_key: "项目名.文件路径", worker_id: "{workerId}" })
-3. 编辑完成后：mcp__hub__hub_release_lock({ holder_token })
-4. 任务完成时：mcp__hub__hub_sync_dag({ business_code: "{bc}", task_id: "{taskId}", title: "{title}", status: "completed", assigned_worker: "{workerId}" })
-5. 重要操作记录：mcp__hub__hub_append_event({ business_code: "{bc}", actor: "{workerId}", event_type: "task.completed", payload: { task_id: "{taskId}" } })
-6. 发现新模式/踩坑：mcp__hub__hub_create_playbook({ business_code: "{bc}", category: "patterns", title: "...", content: "...", worker_id: "{workerId}" })
-```
+**禁止：**
+- 先 `start` 后 spawn
+- 合成 `bt:` agent id
+- 用 `lifecycle_tick` 当生产派工循环
+- 无 `dag_id` 多 DAG 盲派
 
-### Dispatch Rules (Git Sync Cycle)
+### Phase 2.5 — Review Gate（必须）
 
-The entire Phase 2 is a **loop**: pull → sync task state → claim intent → commit+push (lock) → dispatch → review → commit+push (save) → repeat.
+每个 Worker 完成后，Reviewer 必须：
 
-```
-┌─ git pull ───────────────────────────────┐
-│  Read ready tasks from agentflow         │
-│  Claim execution intent in local cache   │
-│  git commit + git push  ← LOCK           │
-│  ┌──────────────────────────┐            │
-│  │ Dispatch Worker (Agent)  │            │
-│  │ Worker completes         │            │
-│  │ Phase 2.5 review         │            │
-│  └──────────────────────────┘            │
-│  PASS → sync completion to agentflow     │
-│  Update leader.json cache + worker state │
-│  git commit + git push  ← SAVE           │
-└──────────────────────────────────────────┘
-```
+1. 读取 `.mycompany/workers/{workerId}/session.json`
+2. **逐文件阅读变更** — 不信任 Worker 摘要
+3. **逐条检查 acceptance criteria**
+4. **全部通过** →
+   - 查询 `available_transitions`，以 `actor_role: "reviewer"` 调用 `transition: "pass"`
+   - 更新 leader.json 缓存：Worker `status: "idle"`, `currentTask: null`
+   - 写入审查报告到 `.mycompany/tasks/completed.md`
+   - 检查 Worker retrospective 是否有新经验，验证 `experience.md` 是否更新
+   - 检查重复模式：同一标准失败 ≥3 次 → 标记 `/agent-company reflect`
+   - `git commit + git push`
+5. **任何失败** →
+   - 以 `actor_role: "reviewer"` 调用 `transition: "rework"`，附带 `metadata.reason`
+   - 写入审查反馈，Worker `status: "idle"`
+   - Leader **重新走 prepare_start → spawn → start** 再派工（不要跳过 prepare/spawn）
 
-1. **`git pull`** — get latest `leader.json` cache + worker metadata
-2. **Read current tasks from agentflow** — ready task means agentflow says `pending`, dependencies satisfied, and no active execution is already in progress for that task
-3. **Sync DAG to hub from agentflow** — for each current task, call `mcp__hub__hub_sync_dag({ task_id, title, status, assigned_worker })`. This makes the Dashboard DAG tab live.
-4. For each ready task:
-   - **Claim execution intent in cache**: write `claimedBy`, `claimedAt` into cached `leader.json` task entry if present, and set the assigned Worker's local `status: "busy"`, `currentTask: taskId`
-   - **Transition source-of-truth state in agentflow**: call `agentflow.task_transition({ namespace_id, task_id, transition: "start", metadata: { actor: "<your-leader-id>", reason: "dispatch" } })` — moves the task `assigned` → `executing`. This is the same `task_transition` interface Worker uses for `submit` and Reviewer uses for `pass`/`rework`. For re-dispatch after a `rework` verdict, use `transition: "resume"` (moves `rework_needed` → `executing`).
-   - **Sync task to hub**: `mcp__hub__hub_sync_dag({ task_id, title, status: "in_progress", assigned_worker })`
-   - **`git commit + git push`** — distributed lock / collaboration checkpoint (if push fails, pull latest state and re-evaluate the ready queue)
-   - **Dispatch** the worker agent
-5. Dispatch up to **3 Workers in parallel**. Queue remaining.
-6. After Worker completes, read its report → proceed to Phase 2.5
-7. **After review**, sync the final task state to agentflow first, then mirror it to hub and `leader.json` cache
-
-### Phase 2.5 — Review Gate (MANDATORY)
-
-After each Worker finishes, the Reviewer MUST:
-
-1. Read the Worker's session report at `.mycompany/workers/{workerId}/session.json`
-2. **Read every changed file** — do not trust the Worker's summary alone
-3. **Check each acceptance criterion** against actual code changes
-4. **ALL pass** →
-   - Mark the task `completed` in agentflow via MCP; task lifecycle truth stays in agentflow
-   - Mirror the completion into `leader/leader.json` cache: update cached `dag[]` snapshot if present, append `historyEntry` to the Worker's `history[]` for compatibility / reporting
-   - Set Worker `status: "idle"`, `currentTask: null`
-   - Write review report to `.mycompany/tasks/completed.md`
-   - **Check Worker's retrospective**: Did the Worker report new learnings? If yes, verify `.mycompany/workers/{workerId}/experience.md` was updated. If the Worker missed updating it, add a note for Leader.
-   - **Check for repeated patterns**: Has this Worker or others failed the same criterion before? If ≥3 times, flag for `/agent-company reflect`.
-   - **`git commit + git push`** — persist cache / review result
-   - Loop back to Phase 2 for next batch
-5. **Any FAIL** → Keep or return the task to the appropriate state in agentflow, write `_reviewNotes` feedback in the local cache if used, set Worker `status: "idle"`, `currentTask: null`, re-dispatch Worker
-
-**No reusability assessment.** Workers are persistent domain agents — they don't get deleted after tasks.
-
-**Review Report Format** (write to `.mycompany/tasks/completed.md`):
+**审查报告格式**（`.mycompany/tasks/completed.md`）：
 ```markdown
 ### {taskId} — {title}
 - Worker: {workerId}

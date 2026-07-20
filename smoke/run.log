@@ -1,0 +1,7 @@
+[smoke] Report   : /c/Users/15775/.claude/skills/agent-company/smoke/REPORT.md
+[smoke] DB path  : /c/Users/15775/.claude/skills/agent-company/smoke/data/agentflow.db
+[smoke] Host bin : /tmp/agentflow.exe
+[smoke] Runner   : host
+[smoke] Spawning agentflow binary in stdio mode (host)...
+[smoke] agentflow exit=0
+[smoke] stdout saved to /c/Users/15775/.claude/skills/agent-company/smoke/run.log.stdout
